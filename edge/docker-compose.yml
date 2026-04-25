@@ -1,0 +1,63 @@
+# LAN edge router — Traefik on the home / office server.
+#
+# This stack is independent of the Blondie image under ../docker/. It runs on
+# the LAN-facing host whose router NATs :80 and :443 to it, and reverse-proxies
+# named subdomains to other machines on the LAN (a dev laptop, a dev desktop
+# running the Blondie container, and any future targets).
+#
+# Static config: command-line flags below (env-substituted from .env).
+# Dynamic config: ./dynamic/*.yml (file provider, hot-reloaded). Edit
+#   dynamic/routes.yml with your real BASE_DOMAIN and LAN target addresses.
+#
+# Usage:
+#   cp .env.example .env   # edit values
+#   $EDITOR dynamic/routes.yml
+#   docker compose up -d
+#   docker compose logs -f traefik
+
+services:
+  traefik:
+    image: traefik:v3.1
+    restart: unless-stopped
+    command:
+      # API + dashboard. Disabled by default; enable by uncommenting the
+      # router block in dynamic/routes.yml and providing TRAEFIK_DASHBOARD_AUTH.
+      - "--api.dashboard=true"
+      - "--api.insecure=false"
+
+      # Entrypoints: :80 redirects to :443.
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+      - "--entrypoints.websecure.address=:443"
+
+      # File provider for dynamic routes (no Docker provider — targets are
+      # remote LAN hosts, not containers on this machine).
+      - "--providers.file.directory=/etc/traefik/dynamic"
+      - "--providers.file.watch=true"
+
+      # Let's Encrypt via HTTP-01 (works because the router forwards :80).
+      - "--certificatesresolvers.le.acme.email=${ACME_EMAIL:?set ACME_EMAIL in .env}"
+      - "--certificatesresolvers.le.acme.storage=/letsencrypt/acme.json"
+      - "--certificatesresolvers.le.acme.httpchallenge=true"
+      - "--certificatesresolvers.le.acme.httpchallenge.entrypoint=web"
+
+      # Access log to stdout (set to DEBUG for troubleshooting ACME).
+      - "--log.level=INFO"
+      - "--accesslog=true"
+
+    ports:
+      - "80:80"
+      - "443:443"
+
+    volumes:
+      - ./dynamic:/etc/traefik/dynamic:ro
+      - traefik-letsencrypt:/letsencrypt
+
+    # If you enable the dashboard router in dynamic/routes.yml, supply the
+    # basic-auth users string here (escape '$' as '$$' in compose).
+    environment:
+      TRAEFIK_DASHBOARD_AUTH: ${TRAEFIK_DASHBOARD_AUTH:-}
+
+volumes:
+  traefik-letsencrypt:

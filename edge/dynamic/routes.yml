@@ -1,0 +1,88 @@
+# Dynamic config for the LAN edge Traefik. Hot-reloaded on save.
+#
+# Replace the placeholder values below with your real domain and LAN target
+# addresses. Each subdomain gets its own Let's Encrypt certificate via the
+# `le` resolver defined in docker-compose.yml.
+#
+# DNS prerequisites:
+#   - A record  dev1.example.com   -> public IP of your router
+#   - A record  prod1.example.com  -> public IP of your router
+#   (or a wildcard A record  *.example.com  -> public IP)
+#
+# Router prerequisites:
+#   - 80/tcp  forwarded to this Traefik host (required for ACME HTTP-01)
+#   - 443/tcp forwarded to this Traefik host (required for HTTPS traffic)
+#
+# Each LAN target should listen on plain HTTP. For Blondie:
+#   dev laptop:    poetry run blondie run --no-ssl --port 8080
+#   dev desktop:   docker run ... blondie:latest   (default :8080, plain HTTP)
+
+http:
+  routers:
+    # ---------- LAMP / bare domain (Coexistence Option 2 — see README) ----------
+    # Uncomment when Apache has been moved off :80/:443 onto an internal port
+    # so Traefik can front the bare domain too. Replace `example.com` with
+    # your actual base domain. Add more `Host(...)` clauses for `www.` etc.
+    # lamp:
+    #   rule: "Host(`example.com`) || Host(`www.example.com`)"
+    #   entryPoints: [websecure]
+    #   service: lamp
+    #   tls:
+    #     certResolver: le
+
+    # ---------- dev1: dev laptop running Blondie from a poetry checkout ----------
+    dev1:
+      rule: "Host(`dev1.example.com`)"
+      entryPoints:
+        - websecure
+      service: dev1
+      tls:
+        certResolver: le
+
+    # ---------- prod1: dev desktop running the Blondie Docker image -------------
+    prod1:
+      rule: "Host(`prod1.example.com`)"
+      entryPoints:
+        - websecure
+      service: prod1
+      tls:
+        certResolver: le
+
+    # ---------- Optional: Traefik dashboard at edge.example.com -----------------
+    # Uncomment and set TRAEFIK_DASHBOARD_AUTH in .env to enable.
+    # dashboard:
+    #   rule: "Host(`edge.example.com`)"
+    #   entryPoints: [websecure]
+    #   service: api@internal
+    #   middlewares: [dashboard-auth]
+    #   tls:
+    #     certResolver: le
+
+  services:
+    # lamp:
+    #   loadBalancer:
+    #     passHostHeader: true
+    #     servers:
+    #       # Apache moved from :80/:443 to e.g. :8081, plain HTTP, loopback only.
+    #       - url: "http://127.0.0.1:8081"
+
+    dev1:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          # Dev laptop on the LAN. Use a static DHCP reservation, mDNS hostname
+          # (e.g. http://laptop.local:8080), or fixed IP.
+          - url: "http://192.168.1.50:8080"
+
+    prod1:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          # Dev desktop running the Blondie Docker image.
+          - url: "http://192.168.1.51:8080"
+
+  # middlewares:
+  #   dashboard-auth:
+  #     basicAuth:
+  #       users:
+  #         - "{{ env \"TRAEFIK_DASHBOARD_AUTH\" }}"
