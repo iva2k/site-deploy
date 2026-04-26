@@ -1,36 +1,39 @@
 # Dynamic config for the LAN edge Traefik. Hot-reloaded on save.
 #
-# Replace the placeholder values below with your real domain and LAN target
-# addresses. Each subdomain gets its own Let's Encrypt certificate via the
-# `le` resolver defined in docker-compose.yml.
+# Three router slots ship by default:
+#   - dev1 / prod1: explicit Host(`...`) routes for named LAN targets.
+#   - apache: HostRegexp(`.+`) catch-all that fronts an Apache (or any
+#     HTTP backend) on the host's loopback. With the docker-compose.yml
+#     defaulting to network_mode: host, Traefik can reach Apache on
+#     127.0.0.1:8080 directly. Comment out the apache block (or change
+#     its service URL) if you don't have a host-side HTTP backend.
+#
+# Each subdomain matched by a specific router gets its own Let's
+# Encrypt certificate via the `le` resolver in docker-compose.yml. The
+# apache catch-all does the same per-host: every new subdomain triggers
+# one ACME HTTP-01 challenge on first hit, then the cert is cached. A
+# wildcard *.example.com A record makes that work for arbitrary
+# subdomains without per-host DNS entries — the only requirement is
+# that the host you visit resolves to this edge host's public IP.
 #
 # DNS prerequisites:
-#   - A record  dev1.example.com   -> public IP of your router
-#   - A record  prod1.example.com  -> public IP of your router
-#   (or a wildcard A record  *.example.com  -> public IP)
+#   - A record dev1.example.com  -> public IP of your router
+#   - A record prod1.example.com -> public IP of your router
+#   - For the apache catch-all: any host that should reach Apache must
+#     resolve to your router's public IP (a wildcard *.example.com A
+#     record is the easy way; second-level domains served by Apache
+#     each need their own A record).
 #
 # Router prerequisites:
 #   - 80/tcp  forwarded to this Traefik host (required for ACME HTTP-01)
 #   - 443/tcp forwarded to this Traefik host (required for HTTPS traffic)
 #
-# Each LAN target should listen on plain HTTP. For Blondie:
-#   dev laptop:    poetry run blondie run --no-ssl --port 8080
-#   dev desktop:   docker run ... blondie:latest   (default :8080, plain HTTP)
+# Each named LAN target should listen on plain HTTP at whatever port
+# you wire up in the `services:` block below (8080 by default).
 
 http:
   routers:
-    # ---------- LAMP / bare domain (Coexistence Option 2 — see README) ----------
-    # Uncomment when Apache has been moved off :80/:443 onto an internal port
-    # so Traefik can front the bare domain too. Replace `example.com` with
-    # your actual base domain. Add more `Host(...)` clauses for `www.` etc.
-    # lamp:
-    #   rule: "Host(`example.com`) || Host(`www.example.com`)"
-    #   entryPoints: [websecure]
-    #   service: lamp
-    #   tls:
-    #     certResolver: le
-
-    # ---------- dev1: dev laptop running Blondie from a poetry checkout ----------
+    # ---------- dev1: dev laptop ----------
     dev1:
       rule: "Host(`dev1.example.com`)"
       entryPoints:
@@ -39,7 +42,7 @@ http:
       tls:
         certResolver: le
 
-    # ---------- prod1: dev desktop running the Blondie Docker image -------------
+    # ---------- prod1: dev desktop ----------
     prod1:
       rule: "Host(`prod1.example.com`)"
       entryPoints:
@@ -47,6 +50,40 @@ http:
       service: prod1
       tls:
         certResolver: le
+
+    # ---------- apache: catch-all → host-side Apache (or any HTTP backend) ----------
+    # Anything that didn't match a more specific router falls here. Forwards
+    # to the host's :8080 with the original Host header preserved, so
+    # Apache's vhosts dispatch as they did before Traefik. Comment this
+    # block out (or change the service URL) if you don't have a host-side
+    # HTTP backend.
+    #
+    # priority: 1 is belt-and-braces — Traefik v3 already gives explicit
+    # Host(`…`) rules a higher implicit priority than HostRegexp, so
+    # dev1 / prod1 still win for their hostnames.
+    apache:
+      rule: "HostRegexp(`^.+$`)"
+      priority: 1
+      entryPoints:
+        - websecure
+      service: apache
+      tls:
+        certResolver: le
+        # Per-host HTTP-01 certs (the default with the current
+        # docker-compose.yml). Each new subdomain triggers one ACME
+        # challenge on first hit, then the cert is cached. Works because
+        # the wildcard A record resolves every subdomain to this host's
+        # public IP.
+        #
+        # For a single wildcard cert (one cert covers *.example.com,
+        # avoids per-subdomain ACME calls and Let's Encrypt rate limits),
+        # switch the resolver to dnschallenge in docker-compose.yml with
+        # your DNS provider's API token, then uncomment:
+        # domains:
+        #   - main: "example.com"
+        #     sans: ["*.example.com"]
+
+    # __APACHE_FALLBACK_ROUTER__
 
     # ---------- Optional: Traefik dashboard at edge.example.com -----------------
     # Uncomment and set TRAEFIK_DASHBOARD_AUTH in .env to enable.
@@ -59,13 +96,6 @@ http:
     #     certResolver: le
 
   services:
-    # lamp:
-    #   loadBalancer:
-    #     passHostHeader: true
-    #     servers:
-    #       # Apache moved from :80/:443 to e.g. :8081, plain HTTP, loopback only.
-    #       - url: "http://127.0.0.1:8081"
-
     dev1:
       loadBalancer:
         passHostHeader: true
@@ -78,11 +108,23 @@ http:
       loadBalancer:
         passHostHeader: true
         servers:
-          # Dev desktop running the Blondie Docker image.
+          # Dev desktop on the LAN. Same options as dev1.
           - url: "http://192.168.1.51:8080"
+
+    apache:
+      loadBalancer:
+        passHostHeader: true     # CRITICAL: Apache vhost dispatch needs the original Host header.
+        servers:
+          # 127.0.0.1 here = the edge host's loopback, because the Traefik
+          # container runs with network_mode: host (see docker-compose.yml).
+          # Match this to wherever Apache is actually listening (e.g.
+          # /etc/apache2/ports.conf says `Listen 127.0.0.1:8080`).
+          - url: "http://127.0.0.1:8080"
+
+  # __APACHE_FALLBACK_MIDDLEWARE__
 
   # middlewares:
   #   dashboard-auth:
   #     basicAuth:
   #       users:
-  #         - "{{ env \"TRAEFIK_DASHBOARD_AUTH\" }}"
+  #         - '{{ env "TRAEFIK_DASHBOARD_AUTH" }}'

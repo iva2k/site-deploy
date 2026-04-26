@@ -1,9 +1,8 @@
 # LAN edge router — Traefik on the home / office server.
 #
-# This stack is independent of the Blondie image under ../docker/. It runs on
-# the LAN-facing host whose router NATs :80 and :443 to it, and reverse-proxies
-# named subdomains to other machines on the LAN (a dev laptop, a dev desktop
-# running the Blondie container, and any future targets).
+# Standalone reverse-proxy + auto-Let's-Encrypt stack. Runs on the LAN-facing
+# host whose router NATs :80 and :443 to it, and routes named subdomains to
+# any number of machines on the LAN.
 #
 # Static config: command-line flags below (env-substituted from .env).
 # Dynamic config: ./dynamic/*.yml (file provider, hot-reloaded). Edit
@@ -19,6 +18,23 @@ services:
   traefik:
     image: traefik:v3.1
     restart: unless-stopped
+
+    # Host networking: Traefik binds the host's :80 / :443 directly (no
+    # Docker port-mapping NAT) and reaches host services through the
+    # host's own loopback. This is what lets the apache catch-all in
+    # dynamic/routes.yml use `http://127.0.0.1:8080` even though Apache
+    # is bound loopback-only — from inside this container, 127.0.0.1
+    # *is* the host. No extra_hosts gymnastics, no Apache rebinding.
+    #
+    # Side effects:
+    #   - the `ports:` block below is informational; Docker ignores it
+    #     under host networking. Whatever this container binds is on
+    #     the host directly. Keep :80 and :443 free of other listeners.
+    #   - this container can't be on a Docker user-defined network; if
+    #     you later want to mix in container peers, switch back to bridge
+    #     networking and add `extra_hosts: ["host.docker.internal:host-gateway"]`.
+    network_mode: host
+
     command:
       # API + dashboard. Disabled by default; enable by uncommenting the
       # router block in dynamic/routes.yml and providing TRAEFIK_DASHBOARD_AUTH.
@@ -46,9 +62,12 @@ services:
       - "--log.level=INFO"
       - "--accesslog=true"
 
-    ports:
-      - "80:80"
-      - "443:443"
+    # Informational only with network_mode: host — Docker ignores this
+    # block. Listed for clarity about what the container binds on the
+    # host. Remove or uncomment depending on your preference.
+    # ports:
+    #   - "80:80"
+    #   - "443:443"
 
     volumes:
       - ./dynamic:/etc/traefik/dynamic:ro

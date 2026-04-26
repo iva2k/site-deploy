@@ -3,24 +3,29 @@
 
 Interviews the operator for site-specific values (ACME email, public
 hostnames, LAN target URLs), renders a patched copy of the lan-edge/ files
-in a temp directory, and pushes them to the server with scp. Optionally
-runs ``docker compose up -d`` on the remote and tails the Traefik logs.
+in a temp directory, and pushes them to the server. Optionally runs
+``docker compose up -d`` on the remote and tails the Traefik logs.
 
-Stdlib only — requires ``ssh`` and ``scp`` on PATH (OpenSSH or Git Bash on
-Windows is fine). The remote host needs Docker + the compose plugin; the
-script checks for both before pushing and prints install instructions if
-either is missing.
+Tooling discovery: the script looks for ``rsync`` first; if found, it uses
+``ssh`` / ``scp`` from the same directory. On Windows, MSYS2 / Cygwin /
+Git-Bash all ship rsync alongside their own ssh, so finding "ssh next to
+rsync" reliably picks the toolchain-correct ssh instead of whatever's
+first on PATH (which on Windows is often the broken native OpenSSH).
+When rsync is found, the script uses it for the file push (faster, single
+round trip, --mkpath creates remote dirs); otherwise it falls back to
+per-file scp. Disable rsync explicitly with ``--no-rsync``.
 
-SSH connection multiplexing is enabled by default on platforms where the
-local ssh binary supports ``ControlMaster``: the first remote command opens
-a master connection (one password / 2FA prompt) and every subsequent
-ssh / scp invocation reuses it via a Unix-domain control socket in a
-script-local temp dir. The master is torn down on exit.
-
-Auto-disabled for Windows native OpenSSH (banner ``OpenSSH_for_Windows_*``)
-because it fails subsequent commands with ``getsockname failed: Not a
-socket``. Override with ``--force-multiplex``, or run from Git Bash / WSL
-where multiplexing works. ``--no-multiplex`` disables it everywhere.
+SSH connection multiplexing: a master connection is opened up front
+(``ssh -M -f -N``, one password / 2FA prompt), verified with
+``ssh -O check``, and used by rsync via ``-e "ssh ... -O proxy"`` for
+clean stdio pass-through. The master is torn down on exit. Direct ssh
+exec commands (mkdir, docker compose, log tail) try to attach to the
+master too on Linux / macOS, but on Windows AF_UNIX socket semantics
+make slave attach unreliable for exec sessions even when rsync
+transport works fine - so on Windows the script bundles all pre-rsync
+remote work (docker / kvm checks + config backup) into one ssh call to
+minimise prompts. For zero prompts on any platform, use ssh-agent +
+public-key auth.
 
 Usage:
     python deploy.py user@edge-host
@@ -28,25 +33,59 @@ Usage:
     python deploy.py edge-host -i ~/.ssh/id_ed25519 -p 2222
     python deploy.py edge-host --reuse                 # keep remote .env / routes.yml
     python deploy.py edge-host --no-multiplex          # one prompt per command
+    python deploy.py edge-host --no-rsync              # use scp even if rsync is available
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import getpass
+import ipaddress
+import os
+import platform
+import re
+import secrets
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
 
 DESCRIPTION = (__doc__ or "Deploy the LAN edge Traefik stack.").splitlines()[0]
 
+# Common ssh options applied to master + every slave invocation.
+# ConnectTimeout caps a stalled handshake at 30 s instead of the OS
+# default (~130 s on Linux); short enough to reject ISP-level outages
+# quickly, long enough to tolerate a slow link.
+DEFAULT_SSH_OPTS: list[str] = [
+    "-o",
+    "StrictHostKeyChecking=accept-new",
+    "-o",
+    "ConnectTimeout=30",
+]
+
+# On Windows, MSYS2 / Cygwin AF_UNIX socket emulation makes slave-attach
+# unreliable for exec sessions (`mux_client_request_session: read from
+# master failed: Connection reset by peer`). The master itself works, and
+# rsync's `-O proxy` stdio-tunnel mode also works, but `ssh -o ControlPath
+# = host cmd` falls back to a fresh connection and re-prompts. Skipping
+# the ControlPath on those slaves avoids the wasted "try then fall back"
+# round trip without losing functionality.
+WIN_DIRECT_SLAVE_UNRELIABLE = platform.system() == "Windows"
+
 DOCKER_INSTALL_HELP = """\
 Docker or the docker compose plugin is missing on the remote host.
 
-Recommended (works on any Linux — adds Docker's official apt/dnf repo and
+Recommended (works on any Linux - adds Docker's official apt/dnf repo and
 installs the engine + CLI + containerd + compose plugin + buildx in one shot):
 
     curl -fsSL https://get.docker.com | sh
@@ -64,7 +103,7 @@ Distro packages (no third-party repo, but compose-plugin name varies):
 
 If 'apt' reports 'Unable to locate package docker-compose-plugin', it means
 that package lives only in Docker's official repository (download.docker.com)
-— not in your distro's repos. Either:
+- not in your distro's repos. Either:
   (a) use the get.docker.com one-liner above (simplest), or
   (b) install docker-compose-v2 from your distro (Ubuntu 22.04+ / Debian 12+), or
   (c) follow the manual repo steps at https://docs.docker.com/engine/install/
@@ -72,17 +111,389 @@ that package lives only in Docker's official repository (download.docker.com)
 Reference: https://docs.docker.com/engine/install/
 """
 
+PORT_CONFLICT_HELP = """\
+  Free :80 and :443 before re-running. Without sudo, listener process
+  names may show as 'unknown' / 'probable'; for full detail run on the
+  remote:
 
-def prompt(label: str, default: str | None = None) -> str:
-    """Read a non-empty value from stdin. Accept Enter as the default if one is supplied."""
+      sudo ss -tlnp 'sport = :80 or sport = :443'
+"""
+
+APACHE_REMEDIATION = """\
+  Apache detected on a port Traefik needs. Two options:
+
+  1. Coexist behind Traefik (recommended - keeps existing vhosts, lets
+     Traefik handle TLS for everything):
+
+       sudo $EDITOR /etc/apache2/ports.conf
+         # replace  'Listen 80'   with  'Listen 127.0.0.1:8080'
+         # remove   'Listen 443'  (Traefik handles TLS now)
+       sudo a2dissite default-ssl                  # turn off Apache :443 vhost
+       # edit your existing vhosts: change <VirtualHost *:80>  ->  <VirtualHost *:8080>
+       sudo apachectl configtest && sudo systemctl reload apache2
+
+     Then uncomment the `lamp` router and service in
+     lan-edge/dynamic/routes.yml so Traefik routes the bare domain to
+     Apache (see the README's "Coexistence Option 2" section).
+
+  2. Stop Apache entirely (if it's no longer serving anything you need):
+
+       sudo systemctl stop apache2
+       sudo systemctl disable apache2
+"""
+
+NGINX_REMEDIATION = """\
+  nginx detected on a port Traefik needs. Either stop it:
+
+      sudo systemctl stop nginx && sudo systemctl disable nginx
+
+  …or move it to an internal port and proxy through Traefik (same shape
+  as the Apache pattern: change 'listen 80;' to 'listen 127.0.0.1:8080;'
+  in your vhosts, drop the 'listen 443 ssl;' lines, then add a Traefik
+  router for the bare domain pointing at 127.0.0.1:8080).
+"""
+
+DOCKER_ACCESS_HELP = """\
+  Docker is installed on the remote, but the SSH user cannot access the
+  daemon socket /var/run/docker.sock.
+
+  Most common cause: the user is not in the 'docker' group. Fix on the
+  remote host:
+
+      sudo usermod -aG docker $USER
+      # then log out and reconnect (or run 'newgrp docker' in the current
+      # shell) so the new group membership takes effect.
+
+  Verify:
+
+      ssh <user>@<host> docker ps    # should succeed without sudo
+
+  If 'docker info' instead reports 'Cannot connect to the Docker daemon',
+  the service is stopped - start it with:
+
+      sudo systemctl enable --now docker
+"""
+
+KVM_INFO = """\
+  KVM is not available on the remote host (/dev/kvm missing or not accessible).
+
+  Plain Docker (containers via namespaces / cgroups) works fine without KVM.
+  KVM is needed for: Docker Desktop on Linux, firecracker / kata-containers,
+  nested VMs, and any workload that boots a real VM inside a container.
+
+  If you need it, on the remote host:
+
+    1. Verify CPU virtualization is enabled in BIOS/UEFI.
+    2. Check CPU support:    grep -cE '(vmx|svm)' /proc/cpuinfo    # nonzero = ok
+    3. Install qemu-kvm:     sudo apt-get install -y qemu-kvm libvirt-daemon-system
+    4. Add user to kvm:      sudo usermod -aG kvm,libvirt $USER    # log out / back in
+    5. Reboot or modprobe kvm-intel / kvm-amd
+"""
+
+
+@dataclass
+class SshTools:
+    """Discovered local toolchain.
+
+    ``rsync`` and ``sshpass`` may be None. ``ssh`` and ``scp`` are chosen
+    near rsync if rsync is found, else from PATH. ``sshpass`` is searched
+    the same way; when present and password auth is needed, every ssh /
+    scp / rsync invocation is prefixed with ``sshpass -f <pwd_file>`` so
+    the user is prompted for the password exactly once.
+    """
+
+    rsync: str | None
+    ssh: str
+    scp: str
+    sshpass: str | None
+
+
+def to_msys_path(p: str) -> str:
+    r"""Convert a Windows-style path to MSYS / Cygwin ``/c/...`` form.
+
+    rsync and scp built for MSYS2 / Cygwin / Git-Bash on Windows treat
+    the first ``:`` in a positional argument as the ``host:path``
+    separator. So ``C:\Users\foo`` becomes ``host=C path=\Users\foo``,
+    which rsync then rejects as "source and destination cannot both be
+    remote" when the other arg is a real ``user@host:path`` remote.
+
+    The MSYS canonical form ``/c/Users/foo`` has no ``:`` and is treated
+    as a local path. This function converts a Windows-style path to
+    that form; on non-Windows or for paths without a drive letter, it
+    only normalizes backslashes to forward slashes (also safe for the
+    MSYS toolchain, which prefers ``/`` separators).
+    """
+    if os.name != "nt":
+        return p
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        drive = p[0].lower()
+        rest = p[2:].replace("\\", "/")
+        if not rest.startswith("/"):
+            rest = "/" + rest
+        return f"/{drive}{rest}"
+    return p.replace("\\", "/")
+
+
+def find_app(name: str, near_dir: Path | None) -> str | None:
+    """Find an executable, preferring ``near_dir`` then PATH.
+
+    Probes a specific directory first, falls back to PATH. Tries both bare
+    names and the ``.exe`` variant for Windows.
+    """
+    if near_dir is not None:
+        for ext in ("", ".exe"):
+            candidate = near_dir / (name + ext)
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return shutil.which(name)
+
+
+def find_tools() -> SshTools:
+    """Locate ssh / scp / rsync, preferring tools near each other.
+
+    ``rsync`` only ships in MSYS2 / Cygwin / Git-Bash toolchains on
+    Windows, so finding ``rsync`` and then taking ssh / scp from the same
+    directory yields the toolchain-correct binaries in those environments.
+    On Linux / macOS rsync and ssh both live in /usr/bin so this is a
+    no-op. Falls back to PATH lookup when rsync is absent.
+
+    Aborts the script if ssh or scp cannot be found at all.
+    """
+    rsync = shutil.which("rsync")
+    near_dir = Path(rsync).parent if rsync else None
+
+    ssh = find_app("ssh", near_dir)
+    scp = find_app("scp", near_dir)
+    sshpass = find_app("sshpass", near_dir)
+
+    if not ssh:
+        raise SystemExit("ssh not found on PATH; install OpenSSH client.")
+    if not scp:
+        raise SystemExit("scp not found on PATH; install OpenSSH client.")
+
+    return SshTools(rsync=rsync, ssh=ssh, scp=scp, sshpass=sshpass)
+
+
+def get_local_ip() -> str:
+    """Return the LAN IP this host uses for outbound traffic, '127.0.0.1' on failure.
+
+    Connects a UDP socket to a non-routable address and reads back what
+    interface the OS picked - no packets are actually sent. Works without
+    privileges on every platform.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def get_git_email() -> str | None:
+    """Return ``user.email`` from git config, or None if unset / git missing."""
+    try:
+        result = subprocess.run(
+            ["git", "config", "--get", "user.email"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return None
+    email = result.stdout.strip()
+    return email or None
+
+
+def normalize_url(url: str) -> str:
+    """Prepend ``http://`` if the input has no scheme."""
+    return url if "://" in url else f"http://{url}"
+
+
+def resolve_url_host(url: str) -> str:
+    """Replace the hostname in a URL with its locally-resolved IP.
+
+    The Traefik container can't always resolve mDNS / NetBIOS / LAN-only
+    hostnames (containers don't share the host's resolver), so we resolve
+    on the local machine - which has /etc/hosts, mDNS, and DNS - and bake
+    the IP into routes.yml. ``localhost`` is special-cased to the host's
+    LAN IP, since pointing Traefik at ``127.0.0.1`` would mean the
+    container itself.
+
+    Pass-through if the hostname is already an IP, missing, or fails to
+    resolve (with a warning printed in the latter case).
+    """
+    parsed = urlparse(url)
+    hostname = parsed.hostname
+    if not hostname:
+        return url
+
+    if hostname.lower() == "localhost":
+        ip = get_local_ip()
+        print(f"  Note: 'localhost' rewritten to {ip} (Traefik runs in a container; localhost would mean itself).")
+    else:
+        try:
+            ipaddress.ip_address(hostname)
+            return url  # already a literal IP
+        except ValueError:
+            pass
+        try:
+            ip = socket.gethostbyname(hostname)
+        except OSError as e:
+            print(f"  Warning: couldn't resolve '{hostname}' ({e}); leaving URL as-is.", file=sys.stderr)
+            print("  The Traefik container may fail to reach this target. Use the IP if so.", file=sys.stderr)
+            return url
+
+    if ip == hostname:
+        return url
+
+    new_netloc = parsed.netloc.replace(hostname, ip, 1)
+    rebuilt = parsed._replace(netloc=new_netloc).geturl()
+    if rebuilt != url:
+        print(f"  Resolved '{hostname}' -> {ip}")
+    return rebuilt
+
+
+def derive_prod1_host(dev1_host: str) -> str | None:
+    """Suggest a prod1 public hostname from dev1's by swapping a leading ``dev1.``
+    or ``dev.`` label for ``prod1.``.
+
+    Returns None if no sensible swap is possible (e.g. dev1 hostname has no
+    recognisable dev prefix), so the caller can fall back to no default.
+    """
+    for prefix in ("dev1.", "dev."):
+        if dev1_host.startswith(prefix):
+            return "prod1." + dev1_host[len(prefix):]
+    return None
+
+
+def extract_base_domain(host: str) -> str | None:
+    """Naive base-domain extractor: take the last two labels.
+
+    ``dev1.iva2k.com`` -> ``iva2k.com``. Doesn't handle multi-level public
+    suffixes like ``co.uk`` (would need a PSL); the user can override the
+    default in the prompt if the heuristic guesses wrong.
+    """
+    parts = host.split(".")
+    if len(parts) < 2:
+        return None
+    return ".".join(parts[-2:])
+
+
+def extract_ssh_target_domain(ssh_target: str) -> str | None:
+    """Extract a usable domain from an SSH target like ``user@host.example.com``.
+
+    Returns the host part after stripping ``user@`` and any ``:port`` suffix,
+    iff it looks like a domain (has at least one dot and isn't an IP). Returns
+    None for IPs, single-label hostnames, or aliases - caller falls back to
+    no default.
+    """
+    target = ssh_target.split("@", 1)[-1]
+    target = target.split(":", 1)[0]
+    try:
+        ipaddress.ip_address(target)
+        return None  # IP literal, not a domain
+    except ValueError:
+        pass
+    if "." not in target:
+        return None  # single label (host alias from ~/.ssh/config)
+    return target
+
+
+def build_apache_fallback(default_domain: str | None) -> tuple[str, str]:
+    """Build the apache-default fallback router and matching middleware YAML.
+
+    The fallback router catches any host that didn't match a more specific
+    router, rewrites the Host header to ``default_domain``, and forwards
+    to Apache. This lets Apache's default vhost serve requests that hit
+    the IP without proper DNS (direct-IP probes, scanners with bogus Host
+    headers, etc.) just like it would have before Traefik.
+
+    Returns a (router_block, middleware_block) tuple of YAML snippets to
+    splice into the rendered routes.yml. Both empty strings when
+    ``default_domain`` is None - the markers are then replaced with empty
+    output, which leaves Traefik to 404 unmatched hosts.
+    """
+    if not default_domain:
+        return "", ""
+    router_block = f"""    # ---------- apache-default: requests for hosts without specific DNS ----------
+    # Rewrites Host header to '{default_domain}' so Apache serves these
+    # with its default vhost. priority 1 keeps it strictly below the
+    # specific apache router (which has its own narrowed HostRegexp).
+    # tls.domains.main pins the served cert to the configured default
+    # domain - Traefik won't try to provision a cert for the bogus host
+    # the request actually carried.
+    apache-default:
+      rule: "HostRegexp(`.+`)"
+      priority: 1
+      entryPoints:
+        - websecure
+      service: apache
+      middlewares:
+        - rewrite-default-host
+      tls:
+        certResolver: le
+        domains:
+          - main: '{default_domain}'"""
+    middleware_block = f"""  middlewares:
+    rewrite-default-host:
+      headers:
+        customRequestHeaders:
+          Host: '{default_domain}'"""
+    return router_block, middleware_block
+
+
+def derive_catchall_rule(domains: list[str]) -> str:
+    """Build a Traefik v3 router rule matching each base domain + its subdomains.
+
+    ``["iva2k.com"]`` -> ``HostRegexp(`^(.+\\.)?iva2k\\.com$`)`` (matches the
+    bare domain and any depth of subdomain). Multiple domains are OR'd
+    inside one regex. An empty list returns the wide-open ``^.+$`` which
+    matches anything (lets the user opt out of narrowing).
+    """
+    cleaned = [d.strip() for d in domains if d.strip()]
+    if not cleaned:
+        return "HostRegexp(`^.+$`)"
+    escaped = [re.escape(d) for d in cleaned]
+    if len(escaped) == 1:
+        return f"HostRegexp(`^(.+\\.)?{escaped[0]}$`)"
+    alt = "|".join(escaped)
+    return f"HostRegexp(`^(.+\\.)?({alt})$`)"
+
+
+def prompt(label: str, default: str | None = None, blank: str | None = None) -> str:
+    """Read a non-empty value from stdin. Accept Enter as the default if one is supplied.
+
+    Enter alone returns the default (when one is given), which makes it
+    impossible to express "deliberately blank" by pressing Enter while a
+    default is shown. To override a default with empty string, type a
+    single dash ``-`` and press Enter - that's the "blank" sentinel and
+    returns ``""``. ``-`` isn't a valid value for any of the prompts
+    that accept this (DNS labels, paths, emails all start with letters /
+    digits), so reuse is unambiguous.
+    """
     suffix = f" [{default}]" if default else ""
     while True:
         raw = input(f"  {label}{suffix}: ").strip()
+        if blank is not None and raw == blank:
+            return ""
         if raw:
             return raw
         if default is not None:
             return default
         print("    (required)")
+
+
+def optional_prompt(label: str) -> str | None:
+    """Like ``prompt`` but explicitly allows blank input.
+
+    Returns None on blank input. Used for "configure or skip" questions
+    where pressing Enter must mean "no, skip this feature" rather than
+    "accept default".
+    """
+    raw = input(f"  {label}: ").strip()
+    return raw or None
 
 
 def confirm(label: str) -> bool:
@@ -99,31 +510,65 @@ def render_env(acme_email: str) -> str:
     )
 
 
-def render_routes(template: str, dev1_host: str, dev1_url: str, prod1_host: str, prod1_url: str) -> str:
-    """Patch the placeholder hostnames and target URLs in the routes.yml template."""
+def render_routes(
+    template: str,
+    dev1_host: str,
+    dev1_url: str,
+    prod1_host: str,
+    prod1_url: str,
+    apache_rule: str,
+    apache_url: str,
+    apache_default_domain: str | None,
+) -> str:
+    r"""Patch the placeholder hostnames, target URLs, and apache catch-all in routes.yml.
+
+    The default rule (``rule: "HostRegexp(`^.+$`)"``, double-quoted YAML) is
+    replaced with a single-quoted YAML string carrying the user-narrowed
+    regex - single quotes preserve backslashes literally so the Go regex
+    ``\.`` (literal dot) survives YAML parsing.
+
+    ``apache_default_domain`` controls the no-DNS fallback router:
+    non-empty enables it (with a Host-rewrite middleware so Apache sees
+    the configured domain instead of the bogus original), empty leaves
+    the marker line replaced with an empty string so unmatched hosts
+    get 404 from Traefik.
+    """
+    fb_router, fb_mw = build_apache_fallback(apache_default_domain)
     return (
         template.replace("dev1.example.com", dev1_host)
         .replace("prod1.example.com", prod1_host)
         .replace("http://192.168.1.50:8080", dev1_url)
         .replace("http://192.168.1.51:8080", prod1_url)
+        .replace('rule: "HostRegexp(`^.+$`)"', f"rule: '{apache_rule}'")
+        .replace("http://127.0.0.1:8080", apache_url)
+        .replace("    # __APACHE_FALLBACK_ROUTER__", fb_router)
+        .replace("  # __APACHE_FALLBACK_MIDDLEWARE__", fb_mw)
     )
 
 
 def ssh_args(identity: str | None, port: int | None) -> list[str]:
-    """Build the optional [-i KEY] [-p PORT] argv tail for ssh."""
+    """Build the optional [-i KEY] [-p PORT] argv tail for ssh.
+
+    Identity is path-converted via to_msys_path so MSYS-side ssh on
+    Windows doesn't choke on a Windows-style ``C:\\users\\...`` argument.
+    No-op on non-Windows.
+    """
     out: list[str] = []
     if identity:
-        out += ["-i", identity]
+        out += ["-i", to_msys_path(identity)]
     if port:
         out += ["-p", str(port)]
     return out
 
 
 def scp_args(identity: str | None, port: int | None) -> list[str]:
-    """Build the optional [-i KEY] [-P PORT] argv tail for scp (note: -P, capital)."""
+    """Build the optional [-i KEY] [-P PORT] argv tail for scp (note: -P, capital).
+
+    Same identity-path conversion as ``ssh_args``.
+    """
     out: list[str] = []
     if identity:
-        out += ["-i", identity]
+        out += ["-i", to_msys_path(identity)]
     if port:
         out += ["-P", str(port)]
     return out
@@ -135,79 +580,1095 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-def ssh_supports_multiplex() -> bool:
+def _ssh_run_clean(
+    cmd: list[str],
+    stdin_input: str | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    r"""subprocess.run wrapper safe for piping bash heredocs over ssh.
+
+    Critical Windows-specific bug this avoids: Python's text-mode
+    subprocess (``text=True``) translates every ``\n`` in the input
+    string to ``os.linesep`` (i.e. ``\r\n``) on the way to the child
+    process's stdin. The right call when the child is a Windows
+    program reading text - but here the child is ssh, which forwards
+    the bytes verbatim to a *remote bash* expecting LF endings. Each
+    line of the bash script then arrives with a trailing ``\r``, which
+    sometimes survives as part of variable values, breaks ``case``
+    parsing, and causes bash exits that ssh propagates as 255.
+
+    This helper bypasses TextIOWrapper by writing stdin as raw UTF-8
+    bytes (no translation), then decodes captured stdout / stderr from
+    UTF-8 with replacement on errors. Outwardly looks the same as
+    ``subprocess.run(... text=True, capture_output=True)``, but with
+    intact line endings on the wire.
+    """
+    stdin_bytes = stdin_input.encode("utf-8") if stdin_input is not None else None
+    proc = subprocess.run(
+        cmd,
+        input=stdin_bytes,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
+    return subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=(proc.stdout or b"").decode("utf-8", errors="replace"),
+        stderr=(proc.stderr or b"").decode("utf-8", errors="replace"),
+    )
+
+
+def run_streaming_ssh(cmd: list[str], script: str) -> int:
+    """Open one ssh session, stream a bash script through stdin, print output live.
+
+    Threading model: a daemon thread feeds the script into the child's stdin
+    while the main thread reads stdout/stderr (merged) line by line and
+    prints. This lets the deploy run as a single ssh authentication: the
+    child is ``ssh user@host bash -s``, all the deploy work flows through
+    that one connection, fail2ban / sshguard see only one auth attempt for
+    the whole deploy.
+
+    Bytes-mode I/O on both ends so Windows-side TextIOWrapper can't
+    translate ``\\n`` to ``\\r\\n`` on the way to bash, and so any non-UTF-8
+    byte in remote output gets replacement-decoded instead of crashing.
+
+    Returns the bash session's exit code. KeyboardInterrupt during
+    streaming terminates the child cleanly and re-raises.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    )
+
+    def feed() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(script.encode("utf-8"))
+            proc.stdin.close()
+        except (OSError):  # BrokenPipeError
+            pass
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+
+    assert proc.stdout is not None
+    try:
+        while True:
+            line_bytes = proc.stdout.readline()
+            if not line_bytes:
+                break
+            sys.stdout.write(line_bytes.decode("utf-8", errors="replace"))
+            sys.stdout.flush()
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        raise
+
+    feeder.join(timeout=2)
+    return proc.wait()
+
+
+def run_ssh_with_backoff(
+    cmd: list[str],
+    stdin_input: str | None = None,
+    backoffs: list[int] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run an ssh command and retry on ssh-level transport failures.
+
+    Returncode 255 = ssh's own error (connect timeout, network reset,
+    etc.) - distinct from a remote command's non-zero exit. By the time
+    a caller invokes this in the deploy flow, auth has already succeeded
+    in the upfront ``verify_ssh_password`` probe, so 255 here means a
+    transient TCP-level blip (ISP NAT, the host's connection tracking
+    glitching after a docker restart, MaxStartups, sshguard cooldown,
+    etc.) - safe to backoff-retry without adding to any auth-failure
+    tally that fail2ban / sshguard would notice.
+
+    Default schedule: 5 s -> 15 s -> 45 s between four total attempts
+    (~65 s of waiting before giving up). Override via ``backoffs`` for
+    a different cadence; pass ``[]`` to disable retries entirely.
+
+    Routes stdin through ``_ssh_run_clean`` so bash heredocs survive
+    Windows-side newline translation intact.
+    """
+    if backoffs is None:
+        backoffs = [5, 15, 45]
+    total_attempts = len(backoffs) + 1
+    proc = _ssh_run_clean(cmd, stdin_input)
+    for i, delay in enumerate(backoffs, start=1):
+        if proc.returncode != 255:
+            break
+        snippet = (proc.stderr or "").strip().splitlines()[0] if proc.stderr else "<no stderr>"
+        print(
+            f"  ssh transient failure (attempt {i}/{total_attempts}): {snippet[:160]}",
+            file=sys.stderr,
+        )
+        print(f"  Retrying in {delay}s...", file=sys.stderr)
+        time.sleep(delay)
+        proc = _ssh_run_clean(cmd, stdin_input)
+    return proc
+
+
+def ssh_supports_multiplex(ssh_bin: str) -> bool:
     """Return True iff the local ssh binary reliably supports ControlMaster.
 
-    Windows native OpenSSH (``ssh.exe`` shipped with Windows 10/11, banner
-    ``OpenSSH_for_Windows_*``) handles the control socket inconsistently and
-    fails subsequent commands with ``getsockname failed: Not a socket``.
-    Cygwin / MSYS2 / Git-Bash ssh (banner ``OpenSSH_*`` without the
-    ``_for_Windows`` suffix) and Linux / macOS ssh work fine.
+    Windows native OpenSSH (banner ``OpenSSH_for_Windows_*``) handles the
+    control socket inconsistently and fails subsequent commands with
+    ``getsockname failed: Not a socket``. Cygwin / MSYS2 / Git-Bash and
+    Linux / macOS work - though direct-exec slave attach on Windows MSYS2
+    is still flaky (handled separately with WIN_DIRECT_SLAVE_UNRELIABLE).
     """
     try:
-        result = subprocess.run(["ssh", "-V"], capture_output=True, text=True, check=False)
+        result = subprocess.run([ssh_bin, "-V"], capture_output=True, text=True, check=False)
     except FileNotFoundError:
         return False
     banner = (result.stderr + result.stdout).lower()
     return "for_windows" not in banner
 
 
-def check_remote_docker(ssh_target: str, sshopts: list[str]) -> bool:
-    """Return True iff docker + docker compose are usable on the remote.
+def can_connect_without_password(
+    ssh_bin: str, ssh_target: str, identity: str | None, port: int | None
+) -> bool:
+    """Probe whether SSH key / agent auth works (no password required).
 
-    Prints install instructions and returns False if either is missing.
-    Returns False with the captured ssh stderr if the SSH connection itself fails.
+    Uses ``BatchMode=yes`` so ssh refuses to prompt - if it returns 0 the
+    server accepts our keys, if it returns non-zero we'll need a password.
+    Capped at 10 seconds so an unreachable host fails the probe quickly.
     """
-    script = (
-        "set -e\n"
-        "command -v docker >/dev/null 2>&1 || exit 10\n"
-        "docker compose version >/dev/null 2>&1 || exit 11\n"
-    )
-    proc = subprocess.run(
-        ["ssh", *sshopts, ssh_target, "bash", "-s"],
-        input=script,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode == 0:
-        return True
-    if proc.returncode in (10, 11):
-        print(DOCKER_INSTALL_HELP, file=sys.stderr)
+    cmd = [
+        ssh_bin,
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        *DEFAULT_SSH_OPTS,
+    ]
+    if identity:
+        cmd += ["-i", to_msys_path(identity)]
+    if port:
+        cmd += ["-p", str(port)]
+    cmd += [ssh_target, "true"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+    except (subprocess.TimeoutExpired, OSError):
         return False
-    # SSH-level failure (auth, network, unknown host, …)
-    print(f"  remote check failed (exit {proc.returncode}):", file=sys.stderr)
+    return result.returncode == 0
+
+
+def write_password_file(password: str) -> str:
+    """Write ``password`` to a fresh 0600 temp file for ``sshpass -f``.
+
+    Returns the path. Caller is responsible for unlinking it.
+    """
+    fd, path = tempfile.mkstemp(prefix="lan-edge-pwd-")
+    try:
+        os.write(fd, password.encode())
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        # Windows ignores POSIX mode bits; permissions are inherited from the
+        # temp dir, which is per-user anyway.
+        pass
+    return path
+
+
+def verify_ssh_password(
+    sshpass_bin: str,
+    ssh_bin: str,
+    ssh_target: str,
+    sshopts: list[str],
+) -> tuple[str, str] | None:
+    """Prompt for SSH password and verify with one test connection.
+
+    Single attempt only: rapid in-script password retries are exactly the
+    pattern fail2ban / sshguard / similar brute-force blacklists are tuned
+    to detect, and a wrong password tripping the lockout is much worse
+    than just bailing now and letting the user re-run after they've
+    confirmed the password manually (e.g. via ``ssh <target>`` once).
+
+    On sshpass exit 5 the helper unlinks the password file, prints a
+    pointed diagnostic, and returns None. Any other non-zero exit aborts
+    the same way (network / host-key / transport problems aren't fixed
+    by re-prompting).
+
+    Returns ``(password, password_file_path)`` on success - caller owns
+    unlinking ``password_file_path``. Returns None on user abort,
+    rejection, transport failure, or timeout.
+    """
+    try:
+        password = getpass.getpass(f"  SSH password for {ssh_target}: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        return None
+    if not password:
+        print("  No password entered.", file=sys.stderr)
+        return None
+
+    pwd_file = write_password_file(password)
+    # sshpass is the cmd[0] exec — keep its path in native form for
+    # subprocess CreateProcess. The -f arg gets MSYS-converted because
+    # MSYS sshpass parses it as a file path. ssh_bin similarly stays
+    # native; sshpass execs it via the MSYS layer which accepts either.
+    test_cmd = [sshpass_bin, "-f", to_msys_path(pwd_file), ssh_bin, *sshopts, ssh_target, "true"]
+    try:
+        proc = subprocess.run(
+            test_cmd, capture_output=True, text=True, check=False, timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            os.unlink(pwd_file)
+        except OSError:
+            pass
+        print("  ssh test connection timed out.", file=sys.stderr)
+        return None
+
+    if proc.returncode == 0:
+        print("  Password accepted.\n")
+        return password, pwd_file
+
+    try:
+        os.unlink(pwd_file)
+    except OSError:
+        pass
+
+    if proc.returncode == 5:
+        print(
+            "  Password rejected by ssh.\n"
+            "  Verify it manually before re-running this script:\n"
+            f"    ssh {ssh_target} true\n"
+            "  Avoid rapid retries - they can trip fail2ban / sshguard /\n"
+            "  similar brute-force blacklists on the remote host. If you've\n"
+            "  recently failed several attempts, wait the lockout window\n"
+            "  (typically 10 minutes) before trying again.",
+            file=sys.stderr,
+        )
+        return None
+
+    print(f"  ssh test failed (exit {proc.returncode}):", file=sys.stderr)
     if proc.stderr:
         print(proc.stderr.rstrip(), file=sys.stderr)
-    return False
+    return None
 
 
-def backup_remote_configs(ssh_target: str, sshopts: list[str], remote_dir: str) -> None:
-    """Snapshot existing .env and dynamic/routes.yml on the remote with a timestamp suffix.
+def make_master_socket_path(ssh_target: str, port: int | None) -> str:
+    """Return a socket path under ``~/.ssh/`` for the multiplex master.
 
-    Silently skips files that don't exist (first deploy) or directories that don't exist.
+    Using ``~/.ssh/`` instead of a system temp dir avoids two classes of
+    bug: socket-path-too-long (Linux's ``sun_path`` is 108 bytes and
+    ``$TMPDIR`` can be deep) and Windows AF_UNIX flakiness in NTFS temp
+    locations. Creates the directory if needed.
     """
-    script = (
-        "set -e\n"
-        f"cd {remote_dir} 2>/dev/null || exit 0\n"
-        "TS=$(date +%Y%m%d-%H%M%S)\n"
-        "for f in .env dynamic/routes.yml; do\n"
-        '  if [ -f "$f" ]; then\n'
-        '    cp "$f" "$f.bak-$TS"\n'
-        '    echo "  backed up $f -> $f.bak-$TS"\n'
-        "  fi\n"
-        "done\n"
-    )
-    subprocess.run(
-        ["ssh", *sshopts, ssh_target, "bash", "-s"],
-        input=script,
+    ssh_dir = Path.home() / ".ssh"
+    ssh_dir.mkdir(mode=0o700, exist_ok=True)
+    safe_target = ssh_target.replace("@", "+at+").replace("/", "_")
+    port_part = f"+{port}" if port else ""
+    suffix = secrets.token_hex(4)
+    return str(ssh_dir / f"lan-edge.{safe_target}{port_part}.{suffix}")
+
+
+def open_ssh_master(
+    ssh_bin: str, ssh_target: str, identity: str | None, port: int | None, socket_path: str
+) -> bool:
+    """Open an SSH multiplex master connection to ``ssh_target``.
+
+    Uses ``-M -f -N`` so the master backgrounds itself after authentication
+    - this is the single password / 2FA prompt for the whole deploy.
+    Verifies the result with ``ssh -O check``. Returns True on success,
+    False if the master could not be established (in which case the caller
+    falls back to per-command authentication).
+    """
+    sock_arg = to_msys_path(socket_path)
+    cmd = [
+        ssh_bin,
+        "-M",
+        "-f",
+        "-N",
+        *DEFAULT_SSH_OPTS,
+        "-o",
+        f"ControlPath={sock_arg}",
+        "-o",
+        "ControlPersist=yes",
+    ]
+    if identity:
+        cmd += ["-i", to_msys_path(identity)]
+    if port:
+        cmd += ["-p", str(port)]
+    cmd.append(ssh_target)
+
+    print(f"  Opening SSH master connection to {ssh_target} (auth prompt here, if any)...")
+    try:
+        result = subprocess.run(cmd, check=False)
+    except FileNotFoundError:
+        print(f"  {ssh_bin} not found.", file=sys.stderr)
+        return False
+    if result.returncode != 0:
+        return False
+
+    check = subprocess.run(
+        [ssh_bin, "-O", "check", "-o", f"ControlPath={sock_arg}", ssh_target],
+        capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    return check.returncode == 0
+
+
+def close_ssh_master(ssh_bin: str, ssh_target: str, socket_path: str) -> None:
+    """Tell the SSH multiplex master to exit. Silent on errors (best effort)."""
+    subprocess.run(
+        [ssh_bin, "-O", "exit", "-o", f"ControlPath={to_msys_path(socket_path)}", ssh_target],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def remote_pre_flight(
+    ssh_prefix: list[str],
+    ssh_bin: str,
+    ssh_target: str,
+    sshopts: list[str],
+    remote_dir: str,
+    *,
+    do_backup: bool,
+    use_sudo: bool = True,
+    sudo_password: str | None = None,
+) -> bool:
+    """Bundle docker check + KVM check + (optional) config backup in one ssh call.
+
+    A single round trip costs one password prompt on platforms where slave
+    multiplex doesn't help (Windows MSYS2). Returns True on success, False
+    if docker / compose are missing (with help printed).
+
+    Backup is conditional: skipped when ``--reuse`` is in effect (caller
+    passes ``do_backup=False``).
+    """
+    backup_block = ""
+    if do_backup:
+        backup_block = f"""\
+echo '== backup'
+if cd {remote_dir} 2>/dev/null; then
+    TS=$(date +%Y%m%d-%H%M%S)
+    for f in .env dynamic/routes.yml; do
+        if [ -f "$f" ]; then
+            cp "$f" "$f.bak-$TS"
+            echo "  backed up $f -> $f.bak-$TS"
+        fi
+    done
+fi
+"""
+
+    want_sudo = "1" if use_sudo else "0"
+    # Embed the password so the remote `sudo -S` can read it from stdin
+    # without re-prompting the user. The script body is encrypted by ssh
+    # in transit; on the remote it lives only in the bash subshell's
+    # memory for the duration of the script. shlex.quote handles every
+    # character (spaces, quotes, $, backslashes) safely.
+    password_decl = ""
+    if use_sudo and sudo_password:
+        password_decl = f"PASSWORD={shlex.quote(sudo_password)}\n"
+
+    script = f"""\
+set +e
+{password_decl}WANT_SUDO={want_sudo}
+REMOTE_DIR={shlex.quote(remote_dir)}
+
+# sudo helper: feed the SSH password to `sudo -S` if PASSWORD is set
+# (matches how upload.sh feeds passwords via sshpass), else fall back to
+# `sudo -n` which only succeeds with passwordless sudo.
+sudo_priv() {{
+    if [ -n "${{PASSWORD:-}}" ]; then
+        echo "$PASSWORD" | sudo -S -p '' -- "$@"
+    else
+        sudo -n -- "$@"
+    fi
+}}
+
+# Try to enter the deploy dir. If it doesn't exist (first deploy) we
+# can't ask docker compose anything project-scoped - leave HAS_DIR=0
+# and skip self-detection / state reporting accordingly.
+HAS_DIR=0
+SELF_TRAEFIK_ID=""
+SELF_TRAEFIK_STATE=""
+if eval cd "$REMOTE_DIR" 2>/dev/null; then
+    HAS_DIR=1
+    SELF_TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)
+    if [ -n "$SELF_TRAEFIK_ID" ]; then
+        SELF_TRAEFIK_STATE=$(docker inspect --format='{{{{.State.Status}}}}' "$SELF_TRAEFIK_ID" 2>/dev/null)
+    fi
+fi
+echo "HAS_DIR=$HAS_DIR"
+echo "SELF_TRAEFIK_STATE=$SELF_TRAEFIK_STATE"
+
+echo '== docker'
+command -v docker >/dev/null 2>&1 || exit 10
+docker compose version >/dev/null 2>&1 || exit 11
+docker info >/dev/null 2>&1 || exit 12
+echo '== ports'
+# Check that :80 and :443 are free for Traefik. Without sudo, the kernel
+# hides the listening process's name for sockets owned by other users
+# (apache -> www-data, nginx -> nginx, etc.). With WANT_SUDO=1 we try
+# sudo (passwordless or with the SSH password); on success ss -tlnp
+# returns definitive names, otherwise fall back to systemctl-probing
+# the common culprits.
+if command -v ss >/dev/null 2>&1; then
+    SUDO_TRIED=0
+    SUDO_OK=0
+    if [ "$WANT_SUDO" = "1" ]; then
+        SUDO_TRIED=1
+        if sudo_priv true >/dev/null 2>&1; then
+            SUDO_OK=1
+        fi
+    fi
+    echo "SUDO_TRIED=$SUDO_TRIED"
+    echo "SUDO_OK=$SUDO_OK"
+
+    port_busy=0
+    for p in 80 443; do
+        if ss -tln "sport = :$p" 2>/dev/null | tail -n +2 | grep -q LISTEN; then
+            if [ "$SUDO_OK" = "1" ]; then
+                proc=$(sudo_priv ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 \\
+                       | sed -n 's/.*users:(("\\([^"]*\\)".*/\\1/p' | head -1)
+            else
+                proc=$(ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 \\
+                       | sed -n 's/.*users:(("\\([^"]*\\)".*/\\1/p' | head -1)
+            fi
+            if [ -z "$proc" ]; then
+                for svc in apache2 httpd nginx lighttpd caddy traefik; do
+                    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+                        proc="$svc (probable)"
+                        break
+                    fi
+                done
+            fi
+            [ -z "$proc" ] && proc="unknown"
+
+            # Self-detection: if the listener is docker-proxy / traefik
+            # and *our* compose project has a traefik container, the
+            # port is held by us (not a conflict). Report informationally
+            # and skip the abort.
+            is_self=0
+            case "$proc" in
+                docker-proxy*|traefik*)
+                    [ -n "$SELF_TRAEFIK_ID" ] && is_self=1
+                    ;;
+            esac
+            if [ "$is_self" = "1" ]; then
+                echo "PORT_${{p}}_SELF=$proc"
+            else
+                echo "PORT_${{p}}=$proc"
+                port_busy=1
+            fi
+        fi
+    done
+    [ $port_busy -eq 1 ] && exit 13
+else
+    echo "PORT_CHECK_SKIPPED=ss command missing"
+fi
+echo '== kvm'
+if [ -e /dev/kvm ]; then
+    echo "KVM_OK"
+else
+    echo "KVM_MISSING"
+fi
+{backup_block}
+echo '== done'
+"""
+    proc = run_ssh_with_backoff(
+        [*ssh_prefix, ssh_bin, *sshopts, ssh_target, "bash", "-s"],
+        stdin_input=script,
+    )
+
+    if proc.returncode == 255:
+        print("  Could not reach the remote after retries.", file=sys.stderr)
+        if proc.stderr:
+            print(f"  Last ssh error: {proc.stderr.strip().splitlines()[-1][:200]}", file=sys.stderr)
+        print(
+            "\n  The deploy hasn't started yet - no files pushed, no\n"
+            "  containers touched. Common causes:\n"
+            "    - transient network blip (try again in a moment)\n"
+            "    - fail2ban / sshguard banning your IP from the burst of\n"
+            "      connections (probe + verify + pre-flight in quick\n"
+            "      succession can trip aggressive rules)\n"
+            "    - host-side firewall just engaged (ufw / iptables)\n"
+            "    - SSH server's MaxStartups limit exceeded\n"
+            "  Verify SSH manually before retrying:\n"
+            f"    ssh {ssh_target} true\n",
+            file=sys.stderr,
+        )
+        return False
+
+    if proc.returncode == 10:
+        print("  docker missing on remote.", file=sys.stderr)
+        print(DOCKER_INSTALL_HELP, file=sys.stderr)
+        return False
+    if proc.returncode == 11:
+        print("  docker compose plugin missing on remote.", file=sys.stderr)
+        print(DOCKER_INSTALL_HELP, file=sys.stderr)
+        return False
+    if proc.returncode == 12:
+        print("  docker daemon socket not accessible by this user.", file=sys.stderr)
+        print(DOCKER_ACCESS_HELP, file=sys.stderr)
+        return False
+    if proc.returncode == 13:
+        print("  Required ports :80 / :443 are already in use on the remote.\n", file=sys.stderr)
+        port_holders: dict[int, str] = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith("PORT_80="):
+                port_holders[80] = line[len("PORT_80="):]
+            elif line.startswith("PORT_443="):
+                port_holders[443] = line[len("PORT_443="):]
+        for p in (80, 443):
+            if p in port_holders:
+                print(f"    :{p:<3} -> {port_holders[p]}", file=sys.stderr)
+        print(file=sys.stderr)
+        print(PORT_CONFLICT_HELP, file=sys.stderr)
+        holders_blob = " ".join(port_holders.values()).lower()
+        if "apache" in holders_blob or "httpd" in holders_blob:
+            print(APACHE_REMEDIATION, file=sys.stderr)
+        elif "nginx" in holders_blob:
+            print(NGINX_REMEDIATION, file=sys.stderr)
+        return False
+    if proc.returncode != 0:
+        print(f"  remote pre-flight failed (exit {proc.returncode}):", file=sys.stderr)
+        if proc.stderr:
+            print(proc.stderr.rstrip(), file=sys.stderr)
+        return False
+
+    out = proc.stdout
+    print("  docker + compose OK.")
+
+    # Existing-deployment awareness: report what was running before the
+    # push, and warn if the container is in a state that 'docker compose
+    # up -d' alone won't fix (restarting / exited).
+    self_state = ""
+    for line in out.splitlines():
+        if line.startswith("SELF_TRAEFIK_STATE="):
+            self_state = line[len("SELF_TRAEFIK_STATE="):].strip()
+            break
+    if self_state:
+        print(f"  Existing traefik container: {self_state}")
+        if self_state in ("restarting", "exited", "dead"):
+            print(
+                f"    Note: container is '{self_state}'. 'docker compose up -d' alone\n"
+                "          may treat it as up-to-date and not restart it. Re-run\n"
+                "          with --recreate to force a clean restart.",
+                file=sys.stderr,
+            )
+
+    # Self-bound ports (docker-proxy / traefik from our compose project)
+    # are reported informationally - they're not a conflict, just a note
+    # that the existing deployment is still serving.
+    self_ports = []
+    for line in out.splitlines():
+        if line.startswith("PORT_80_SELF="):
+            self_ports.append(("80", line[len("PORT_80_SELF="):].strip()))
+        elif line.startswith("PORT_443_SELF="):
+            self_ports.append(("443", line[len("PORT_443_SELF="):].strip()))
+
+    if "PORT_CHECK_SKIPPED=" in out:
+        print("  Ports :80 / :443: not checked (ss command missing).")
+    elif self_ports:
+        sudo_note = ""
+        if "SUDO_TRIED=1" in out:
+            sudo_note = " (sudo authoritative)" if "SUDO_OK=1" in out else ""
+        held_by = ", ".join(f":{p} -> {proc_name}" for p, proc_name in self_ports)
+        print(f"  Ports :80 / :443: held by THIS deployment ({held_by}).{sudo_note}")
+    else:
+        sudo_note = ""
+        if "SUDO_TRIED=1" in out:
+            sudo_note = " (sudo authoritative)" if "SUDO_OK=1" in out else " (sudo unavailable; would need NOPASSWD for full detection)"
+        print(f"  Ports :80 / :443: free.{sudo_note}")
+
+    if "KVM_OK" in out:
+        print("  KVM: /dev/kvm present.")
+    else:
+        print(KVM_INFO)
+    if do_backup:
+        for line in out.splitlines():
+            if line.startswith("  backed up "):
+                print(line)
+    return True
+
+
+POST_LAUNCH_SCRIPT = r"""
+set +e
+__PASSWORD_DECL__WANT_SUDO=__WANT_SUDO__
+
+sudo_priv() {
+    if [ -n "${PASSWORD:-}" ]; then
+        echo "$PASSWORD" | sudo -S -p '' -- "$@"
+    else
+        sudo -n -- "$@"
+    fi
+}
+
+cd __REMOTE_DIR__ 2>/dev/null || { echo "FAIL: cannot cd to __REMOTE_DIR__"; exit 30; }
+
+echo
+echo "=== docker compose status ==="
+docker compose ps
+
+echo
+echo "=== container details ==="
+TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)
+if [ -z "$TRAEFIK_ID" ]; then
+    echo "  traefik service NOT running."
+    echo
+    echo "  --- docker compose ps -a (including stopped) ---"
+    docker compose ps -a
+    echo
+    echo "  --- last 100 log lines from any traefik attempt ---"
+    docker compose logs --tail=100 traefik 2>&1 | tail -100
+    exit 31
+fi
+NAME=$(docker inspect --format='{{.Name}}' "$TRAEFIK_ID" 2>/dev/null | sed 's|^/||')
+STATUS=$(docker inspect --format='{{.State.Status}}' "$TRAEFIK_ID" 2>/dev/null)
+RESTARTS=$(docker inspect --format='{{.RestartCount}}' "$TRAEFIK_ID" 2>/dev/null)
+STARTED=$(docker inspect --format='{{.State.StartedAt}}' "$TRAEFIK_ID" 2>/dev/null)
+echo "  Name:     $NAME"
+echo "  Status:   $STATUS  (restarts: $RESTARTS, started: $STARTED)"
+
+echo
+echo "=== container port mappings ==="
+docker port "$TRAEFIK_ID" || echo "  (no ports exported)"
+
+echo
+echo "=== host listeners on :80 and :443 ==="
+SUDO_OK=0
+if [ "$WANT_SUDO" = "1" ] && sudo_priv true >/dev/null 2>&1; then
+    SUDO_OK=1
+fi
+if [ "$SUDO_OK" = "1" ]; then
+    sudo_priv ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null
+else
+    echo "  (sudo unavailable; process names may be hidden)"
+    ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null
+fi
+[ -z "$(ss -tln 'sport = :80' 2>/dev/null | tail -n +2)"  ] && echo "  WARNING: nothing listening on :80"
+[ -z "$(ss -tln 'sport = :443' 2>/dev/null | tail -n +2)" ] && echo "  WARNING: nothing listening on :443"
+
+echo
+echo "=== HTTP probes (from the edge host itself) ==="
+for url in "http://localhost/" "https://localhost/"; do
+    code=$(curl -sk -o /dev/null -w '%{http_code} (%{time_total}s)' --max-time 5 "$url" 2>&1)
+    echo "  $url  ->  ${code:-FAIL}"
+done
+
+echo
+echo "=== Traefik log entries (last 200 lines, filtered) ==="
+docker logs --tail=200 "$TRAEFIK_ID" 2>&1 \
+    | grep -iE 'error|warn|cert|entrypoint|listening|panic|fatal|denied|failed|bind' \
+    | tail -25
+
+if [ "$STATUS" != "running" ]; then
+    exit 32
+fi
+"""
+
+
+def post_launch_check(
+    ssh_prefix: list[str],
+    ssh_bin: str,
+    ssh_target: str,
+    sshopts: list[str],
+    remote_dir: str,
+    *,
+    use_sudo: bool,
+    sudo_password: str | None,
+) -> int:
+    """After ``docker compose up -d``, run a single bundled diagnostic ssh call.
+
+    Reports container status, port mappings (host-side), listener bindings on
+    :80 / :443, HTTP / HTTPS probe results from the edge host itself, and any
+    recent error / warning / certificate / entrypoint log entries. All in one
+    ssh round trip so password / 2FA prompts (if any) are minimised.
+
+    Returns the remote exit code: 0 on healthy, 30+ on various trouble (31 =
+    no traefik service, 32 = container not running). Caller prints the
+    captured stdout regardless so the user always sees the diagnostic.
+    """
+    password_decl = ""
+    if use_sudo and sudo_password:
+        password_decl = f"PASSWORD={shlex.quote(sudo_password)}\n"
+    want_sudo = "1" if use_sudo else "0"
+
+    script = (
+        POST_LAUNCH_SCRIPT
+        .replace("__PASSWORD_DECL__", password_decl)
+        .replace("__WANT_SUDO__", want_sudo)
+        .replace("__REMOTE_DIR__", remote_dir)
+    )
+
+    proc = run_ssh_with_backoff(
+        [*ssh_prefix, ssh_bin, *sshopts, ssh_target, "bash", "-s"],
+        stdin_input=script,
+    )
+
+    if proc.stdout:
+        print(proc.stdout, end="")
+    if proc.stderr:
+        print(proc.stderr, end="", file=sys.stderr)
+
+    if proc.returncode == 255:
+        print(
+            "\n  Post-launch check skipped: SSH still unreachable after retry.\n"
+            "  The deploy itself probably succeeded - rsync and 'docker compose\n"
+            "  up -d' completed before this step. Common causes:\n"
+            "    - transient network blip / ISP throttling / fail2ban backoff\n"
+            "    - host-side firewall (ufw / iptables) tripped by the burst\n"
+            "    - the host briefly rebooted or rotated public IP\n"
+            "  Verify manually once the host is reachable:\n"
+            f"    ssh {ssh_target} 'cd {remote_dir} && docker compose ps'\n"
+            f"    ssh {ssh_target} 'cd {remote_dir} && docker compose logs traefik | tail -50'\n",
+            file=sys.stderr,
+        )
+
+    return proc.returncode
+
+
+def build_unified_deploy_script(
+    *,
+    remote_dir: str,
+    sudo_password: str | None,
+    use_sudo: bool,
+    files: list[tuple[str, bytes]],
+    do_backup: bool,
+    do_recreate: bool,
+    no_up: bool,
+) -> str:
+    """Build the full bash deploy script: one big text fed to one ssh session.
+
+    Sections (each prints a banner so the live output is readable):
+
+      1. Setup variables, sudo helper.
+      2. Pre-flight: docker / docker-compose / docker-info / KVM / port check
+         with self-detection of our own running traefik.
+      3. Optional backup of existing .env and dynamic/routes.yml.
+      4. File uploads via base64 heredocs (no rsync / scp needed,
+         everything goes through the existing ssh stdin pipe).
+      5. ``docker compose up -d`` (unless ``no_up``).
+      6. Post-launch: container status, port mappings, host listeners,
+         HTTP probes, recent traefik log entries.
+
+    All in one bash session = one ssh authentication for the whole
+    deploy. ``files`` is a list of ``(remote_relpath, content_bytes)``
+    pairs — content is base64-encoded and decoded on the remote.
+    """
+    lines: list[str] = []
+    add = lines.append
+
+    # ---- header / variables ----
+    add("set -uo pipefail")
+    if use_sudo and sudo_password:
+        add(f"PASSWORD={shlex.quote(sudo_password)}")
+    else:
+        add("PASSWORD=")
+    add(f"WANT_SUDO={'1' if use_sudo else '0'}")
+    add(f"REMOTE_DIR={shlex.quote(remote_dir)}")
+    add("")
+
+    # ---- sudo helper ----
+    add("sudo_priv() {")
+    add('    if [ -n "${PASSWORD:-}" ]; then')
+    add('        echo "$PASSWORD" | sudo -S -p "" -- "$@"')
+    add("    else")
+    add('        sudo -n -- "$@"')
+    add("    fi")
+    add("}")
+    add("")
+
+    # ---- existing-deployment self-detection ----
+    add('echo "=== detect existing deployment ==="')
+    add('HAS_DIR=0')
+    add('SELF_TRAEFIK_ID=""')
+    add('SELF_TRAEFIK_STATE=""')
+    add('if eval cd "$REMOTE_DIR" 2>/dev/null; then')
+    add('    HAS_DIR=1')
+    add('    SELF_TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)')
+    add('    if [ -n "$SELF_TRAEFIK_ID" ]; then')
+    add(
+        '        SELF_TRAEFIK_STATE=$(docker inspect --format=\'{{.State.Status}}\' "$SELF_TRAEFIK_ID" 2>/dev/null)'
+    )
+    add("    fi")
+    add("fi")
+    add('echo "  HAS_DIR=$HAS_DIR  SELF_TRAEFIK_STATE=${SELF_TRAEFIK_STATE:-<none>}"')
+    add("")
+
+    # ---- pre-flight: docker, kvm, ports ----
+    add('echo "=== pre-flight: docker / compose / kvm ==="')
+    add("command -v docker >/dev/null 2>&1 || { echo \"  FAIL: docker not installed\"; exit 10; }")
+    add('docker compose version >/dev/null 2>&1 || { echo "  FAIL: docker compose plugin missing"; exit 11; }')
+    add('docker info >/dev/null 2>&1 || { echo "  FAIL: docker daemon socket not accessible (user not in docker group?)"; exit 12; }')
+    add('echo "  docker + compose OK"')
+    add("if [ -e /dev/kvm ]; then")
+    add('    echo "  KVM: /dev/kvm present"')
+    add("else")
+    add('    echo "  KVM: /dev/kvm missing (informational; not required for plain Docker)"')
+    add("fi")
+    add("")
+
+    add('echo "=== pre-flight: ports :80 / :443 ==="')
+    add("if command -v ss >/dev/null 2>&1; then")
+    add('    SUDO_OK=0')
+    add('    if [ "$WANT_SUDO" = "1" ] && sudo_priv true >/dev/null 2>&1; then')
+    add("        SUDO_OK=1")
+    add("    fi")
+    add('    port_busy=0')
+    add("    for p in 80 443; do")
+    add('        if ss -tln "sport = :$p" 2>/dev/null | tail -n +2 | grep -q LISTEN; then')
+    add('            if [ "$SUDO_OK" = "1" ]; then')
+    add(
+        '                proc=$(sudo_priv ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 | sed -n \'s/.*users:(("\\([^"]*\\)".*/\\1/p\' | head -1)'
+    )
+    add("            else")
+    add(
+        '                proc=$(ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 | sed -n \'s/.*users:(("\\([^"]*\\)".*/\\1/p\' | head -1)'
+    )
+    add("            fi")
+    add('            if [ -z "$proc" ]; then')
+    add("                for svc in apache2 httpd nginx lighttpd caddy traefik; do")
+    add('                    if systemctl is-active --quiet "$svc" 2>/dev/null; then')
+    add('                        proc="$svc (probable)"')
+    add("                        break")
+    add("                    fi")
+    add("                done")
+    add("            fi")
+    add('            [ -z "$proc" ] && proc="unknown"')
+    add('            is_self=0')
+    add('            case "$proc" in')
+    add("                docker-proxy*|traefik*)")
+    add('                    [ -n "$SELF_TRAEFIK_ID" ] && is_self=1')
+    add("                    ;;")
+    add("            esac")
+    add('            if [ "$is_self" = "1" ]; then')
+    add('                echo "  :$p is held by THIS deployment ($proc) - OK"')
+    add("            else")
+    add('                echo "  FAIL: :$p is held by $proc"')
+    add("                port_busy=1")
+    add("            fi")
+    add("        fi")
+    add("    done")
+    add("    [ $port_busy -eq 1 ] && exit 13")
+    add('    echo "  ports :80 / :443 OK"')
+    add("else")
+    add('    echo "  ss not available; skipping port check"')
+    add("fi")
+    add("")
+
+    # ---- optional backup ----
+    if do_backup:
+        add('echo "=== backup existing config ==="')
+        add('if eval cd "$REMOTE_DIR" 2>/dev/null; then')
+        add("    TS=$(date +%Y%m%d-%H%M%S)")
+        add("    for f in .env dynamic/routes.yml; do")
+        add('        if [ -f "$f" ]; then')
+        add('            cp "$f" "$f.bak-$TS"')
+        add('            echo "  backed up $f -> $f.bak-$TS"')
+        add("        fi")
+        add("    done")
+        add("else")
+        add('    echo "  (first deploy; nothing to back up)"')
+        add("fi")
+        add("")
+
+    # ---- file uploads via base64 heredocs ----
+    add('echo "=== push files (base64 over the existing ssh) ==="')
+    add('eval mkdir -p "$REMOTE_DIR" "$REMOTE_DIR/dynamic"')
+    add('eval cd "$REMOTE_DIR"')
+    for relpath, content in files:
+        content_b64 = base64.b64encode(content).decode("ascii")
+        eof = f"BLONDIE_EOF_{secrets.token_hex(8)}"
+        add(f"base64 -d > {shlex.quote(relpath)} <<'{eof}'")
+        # base64 output wraps lines automatically; embed verbatim.
+        add(content_b64)
+        add(eof)
+        add(f'echo "  pushed {relpath} ($(wc -c < {shlex.quote(relpath)}) bytes)"')
+    add("")
+
+    # ---- compose up ----
+    if not no_up:
+        add('echo "=== docker compose up -d ==="')
+        up = "docker compose up -d --remove-orphans"
+        if do_recreate:
+            up += " --force-recreate"
+        add(f"{up} || {{ echo \"  FAIL: docker compose up returned non-zero\"; exit 40; }}")
+        add("")
+
+    # ---- post-launch ----
+    if not no_up:
+        add('echo "=== post-launch: container status ==="')
+        add('TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)')
+        add('if [ -z "$TRAEFIK_ID" ]; then')
+        add('    echo "  FAIL: traefik service not found after up -d"')
+        add("    docker compose ps -a")
+        add("    exit 31")
+        add("fi")
+        add(
+            'NAME=$(docker inspect --format=\'{{.Name}}\' "$TRAEFIK_ID" | sed \'s|^/||\')'
+        )
+        add('STATUS=$(docker inspect --format=\'{{.State.Status}}\' "$TRAEFIK_ID")')
+        add('echo "  $NAME: $STATUS"')
+        add('echo "  ports: $(docker port "$TRAEFIK_ID" | paste -s -d, -)"')
+        add("")
+
+        add('echo "=== post-launch: host listeners ==="')
+        add('SUDO_OK=0')
+        add('if [ "$WANT_SUDO" = "1" ] && sudo_priv true >/dev/null 2>&1; then SUDO_OK=1; fi')
+        add('if [ "$SUDO_OK" = "1" ]; then')
+        add(
+            "    sudo_priv ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null"
+            ' | sed \'s/^/  /\''
+        )
+        add("else")
+        add(
+            "    ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null"
+            ' | sed \'s/^/  /\''
+        )
+        add("fi")
+        add("")
+
+        add('echo "=== post-launch: HTTP probes from edge host ==="')
+        add('for url in "http://localhost/" "https://localhost/"; do')
+        add(
+            "    code=$(curl -sk -o /dev/null -w '%{http_code} (%{time_total}s)'"
+            ' --max-time 5 "$url" 2>&1)'
+        )
+        add('    echo "  $url -> ${code:-FAIL}"')
+        add("done")
+        add("")
+
+        add('echo "=== post-launch: traefik log highlights ==="')
+        add(
+            "docker logs --tail=200 \"$TRAEFIK_ID\" 2>&1"
+            " | grep -iE 'error|warn|cert|entrypoint|listening|panic|fatal|denied|failed|bind'"
+            " | tail -25 | sed 's/^/  /' || true"
+        )
+        add("")
+        add('if [ "$STATUS" != "running" ]; then')
+        add('    echo "  FAIL: container is not in running state"')
+        add("    exit 32")
+        add("fi")
+        add("")
+
+    add('echo "=== DEPLOY COMPLETE ==="')
+    return "\n".join(lines) + "\n"
+
+
+def push_with_rsync(
+    rsync_bin: str,
+    ssh_prefix: list[str],
+    ssh_bin: str,
+    ssh_extra_opts: list[str],
+    identity: str | None,
+    port: int | None,
+    staging: Path,
+    ssh_target: str,
+    remote_dir: str,
+) -> None:
+    """Push the staging directory contents to the remote with rsync.
+
+    The ``-e <ssh-cmd>`` argument tells rsync which ssh transport to use;
+    we pass ``ssh_prefix`` (e.g. ``sshpass -f <pwd-file>``), ``ssh_bin``
+    plus DEFAULT_SSH_OPTS, the multiplex options if available (with
+    ``-O proxy`` for clean stdio pass-through through the master), and
+    any ``-i`` / ``-p`` flags.
+
+    ``--mkpath`` creates missing remote parent directories in one round
+    trip, replacing the explicit ``ssh ... mkdir -p`` step that would
+    otherwise be needed with scp.
+    """
+    ssh_e_parts = [*ssh_prefix, ssh_bin, *DEFAULT_SSH_OPTS, *ssh_extra_opts, *ssh_args(identity, port)]
+    ssh_e = shlex.join(ssh_e_parts)
+
+    # Convert local path to MSYS form on Windows so rsync doesn't see the
+    # drive letter as a host:path separator. See to_msys_path() docstring.
+    src = to_msys_path(str(staging).rstrip("/\\")) + "/"
+    dst = f"{ssh_target}:{remote_dir}/"
+
+    run(
+        [
+            rsync_bin,
+            "-az",
+            "--mkpath",
+            "--info=progress2",
+            "-e",
+            ssh_e,
+            src,
+            dst,
+        ]
+    )
+
+
+def push_with_scp(
+    ssh_prefix: list[str],
+    tools: SshTools,
+    sshopts: list[str],
+    scpopts: list[str],
+    staging: Path,
+    ssh_target: str,
+    remote_dir: str,
+    *,
+    reuse: bool,
+) -> None:
+    """Push the staging files with scp (per-file).
+
+    Used when rsync is unavailable or disabled. Issues an explicit
+    ``mkdir -p`` for the remote ``dynamic/`` directory because scp doesn't
+    create parent dirs. ``remote_dir`` is intentionally NOT shell-quoted
+    so the remote bash expands ``~`` - quoting would tell bash to enter a
+    *literal* ``~/...`` directory.
+    """
+    run([*ssh_prefix, tools.ssh, *sshopts, ssh_target, f"mkdir -p {remote_dir}/dynamic"])
+
+    # Convert local file paths to MSYS form on Windows so scp doesn't see
+    # the drive letter as a host:path separator. See to_msys_path() doc.
+    run(
+        [
+            *ssh_prefix,
+            tools.scp,
+            *scpopts,
+            to_msys_path(str(staging / "docker-compose.yml")),
+            to_msys_path(str(staging / "README.md")),
+            f"{ssh_target}:{remote_dir}/",
+        ]
+    )
+    if not reuse:
+        run(
+            [
+                *ssh_prefix,
+                tools.scp,
+                *scpopts,
+                to_msys_path(str(staging / ".env")),
+                f"{ssh_target}:{remote_dir}/",
+            ]
+        )
+        run(
+            [
+                *ssh_prefix,
+                tools.scp,
+                *scpopts,
+                to_msys_path(str(staging / "dynamic" / "routes.yml")),
+                f"{ssh_target}:{remote_dir}/dynamic/",
+            ]
+        )
 
 
 def main() -> int:
-    """Entry point: parse args, interview (unless --reuse), check remote, push, bring up."""
+    """Entry point: parse args, discover tools, set up multiplex master, deploy."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("ssh_target", help="SSH destination, e.g. user@edge-host or host alias from ~/.ssh/config")
     parser.add_argument("--remote-dir", default="~/blondie-edge", help="remote directory (default: %(default)s)")
@@ -231,151 +1692,334 @@ def main() -> int:
         action="store_true",
         help="force SSH multiplexing even on platforms where it is auto-disabled (Windows native OpenSSH)",
     )
+    parser.add_argument(
+        "--no-rsync",
+        action="store_true",
+        help="don't use rsync for the file push; fall back to per-file scp even if rsync is on PATH",
+    )
+    parser.add_argument(
+        "--no-sudo",
+        action="store_true",
+        help="don't try sudo on the remote (less detail in port-conflict diagnostics). "
+        "Default: feeds the SSH password to 'sudo -S' on the remote when available, "
+        "or falls back to 'sudo -n' for passwordless sudo configurations.",
+    )
+    parser.add_argument(
+        "--recreate",
+        action="store_true",
+        help="pass --force-recreate to 'docker compose up -d' so the traefik "
+        "container is rebuilt even if its compose config hasn't changed. Use when "
+        "an already-running container is in a stuck / restarting / exited state - "
+        "plain 'up -d' would leave it alone.",
+    )
     args = parser.parse_args()
 
-    print(f"\nDeploying lan-edge → {args.ssh_target}:{args.remote_dir}\n")
+    print(f"\nDeploying lan-edge -> {args.ssh_target}:{args.remote_dir}\n")
 
-    # Decide whether to use SSH connection multiplexing. With multiplexing,
-    # the first remote command opens a master connection that every
-    # subsequent ssh/scp invocation reuses via a Unix-domain control socket
-    # — one password / 2FA prompt for the whole deploy. Auto-disabled when
-    # the local ssh binary is Windows native OpenSSH because that version
-    # fails subsequent commands with "getsockname failed: Not a socket".
-    use_multiplex = not args.no_multiplex
-    if use_multiplex and not args.force_multiplex and not ssh_supports_multiplex():
+    tools = find_tools()
+    print("  Discovered toolchain:")
+    print(f"    ssh:     {tools.ssh}")
+    print(f"    scp:     {tools.scp}")
+    if args.no_rsync:
+        print("    rsync:   (disabled by --no-rsync; using scp)")
+    elif tools.rsync:
+        print(f"    rsync:   {tools.rsync}")
+    else:
+        print("    rsync:   (not found; using scp)")
+    print(f"    sshpass: {tools.sshpass or '(not found)'}")
+    print()
+
+    # Probe whether key / agent auth works. If it does, no prompts at all.
+    # If not, prefer sshpass (one prompt total, password fed to every ssh /
+    # scp / rsync invocation), falling back to ssh-multiplex (one prompt
+    # for the master, then re-prompts on Windows MSYS2 since the slave
+    # attach there is broken - see WIN_DIRECT_SLAVE_UNRELIABLE).
+    print("  Probing SSH authentication mode (≤15s)…")
+    needs_password = not can_connect_without_password(tools.ssh, args.ssh_target, args.identity, args.port)
+
+    ssh_prefix: list[str] = []
+    password_file: str | None = None
+    sudo_password: str | None = None
+    use_master = False
+
+    if not needs_password:
+        print("  Key / agent auth works - no password prompts expected.\n")
+    elif tools.sshpass:
+        print(f"  Password auth needed for {args.ssh_target}; sshpass available.")
+        print("  Enter the password ONCE; it'll be auto-fed to every ssh / scp / rsync call.")
+        # Verify the password with a test ssh before committing to the full
+        # deploy; on sshpass exit 5 (rejected) the helper re-prompts, up to
+        # 3 attempts. Saves users from wading through a half-broken deploy
+        # caused by a typo'd password.
+        verify_sshopts = DEFAULT_SSH_OPTS + ssh_args(args.identity, args.port)
+        result = verify_ssh_password(tools.sshpass, tools.ssh, args.ssh_target, verify_sshopts)
+        if result is None:
+            return 1
+        sudo_password, password_file = result
+        # password_file stays in native form for the os.unlink() at exit;
+        # the path inside the ssh_prefix arg list goes through to_msys_path
+        # so MSYS sshpass gets a path it parses cleanly (and so the same
+        # ssh_prefix is safe to splice into rsync's `-e` shell argument).
+        ssh_prefix = [tools.sshpass, "-f", to_msys_path(password_file)]
+        # Keep the password in scope so the remote pre-flight can pipe it
+        # to `sudo -S` (matches upload.sh's "we already have the password,
+        # feed it" pattern) for definitive port-listener detection without
+        # re-prompting. Released when main() returns.
+    else:
         print(
-            "  Note: local ssh is Windows native OpenSSH; multiplexing disabled.\n"
-            "        Each ssh/scp command will authenticate independently.\n"
-            "        Use --force-multiplex to override, or run from Git Bash / WSL\n"
-            "        for a single auth prompt per deploy.\n"
+            "  Password auth needed but sshpass is not installed. Falling back to\n"
+            "  the ssh multiplex master - one prompt for the master, but on Windows\n"
+            "  MSYS2 each direct ssh exec will still re-prompt due to the AF_UNIX\n"
+            "  slave-attach bug.\n"
+            "\n"
+            "  For a single-prompt deploy, install sshpass on this machine:\n"
+            "    MSYS2 / Git Bash:  pacman -S sshpass\n"
+            "    Debian / Ubuntu:   sudo apt-get install sshpass\n"
+            "    macOS / Homebrew:  brew install hudochenkov/sshpass/sshpass\n"
+            "\n"
+            "  Or set up key auth:  ssh-copy-id " + args.ssh_target + "\n",
+            file=sys.stderr,
         )
-        use_multiplex = False
+        use_master = not args.no_multiplex
+        if use_master and not args.force_multiplex and not ssh_supports_multiplex(tools.ssh):
+            print(
+                "  Note: local ssh is Windows native OpenSSH; multiplex disabled too.\n"
+                "        Use --force-multiplex to override, or run from Git Bash / WSL.\n"
+            )
+            use_master = False
 
-    mux_dir: TemporaryDirectory[str] | None = None
-    mux_opts: list[str] = []
     mux_socket: str | None = None
-    if use_multiplex:
-        mux_dir = TemporaryDirectory(prefix="lan-edge-mux-")
-        mux_socket = str(Path(mux_dir.name) / "s")
-        mux_opts = [
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            f"ControlPath={mux_socket}",
-            "-o",
-            "ControlPersist=600",
-        ]
+    if use_master:
+        mux_socket = make_master_socket_path(args.ssh_target, args.port)
+        if open_ssh_master(tools.ssh, args.ssh_target, args.identity, args.port, mux_socket):
+            print("  SSH master established.\n")
+        else:
+            print("  SSH master setup failed; falling back to per-command authentication.\n", file=sys.stderr)
+            try:
+                Path(mux_socket).unlink(missing_ok=True)
+            except OSError:
+                pass
+            mux_socket = None
 
-    sshopts = mux_opts + ssh_args(args.identity, args.port)
-    scpopts = mux_opts + scp_args(args.identity, args.port)
+    # Direct ssh / scp slave commands: only attach to master where it
+    # actually helps. With sshpass, master is unnecessary (sshpass already
+    # eliminates prompts). On Windows MSYS2 the slave attach is broken
+    # for direct exec even when there's a master.
+    # mux_socket is kept in native (Windows) form for Python file ops
+    # like Path(...).unlink(); convert to MSYS form on the way out to
+    # ssh, which on MSYS prefers the /c/... layout for socket paths.
+    direct_mux_opts: list[str] = []
+    if mux_socket and not WIN_DIRECT_SLAVE_UNRELIABLE:
+        direct_mux_opts = ["-o", f"ControlPath={to_msys_path(mux_socket)}"]
+
+    sshopts = DEFAULT_SSH_OPTS + direct_mux_opts + ssh_args(args.identity, args.port)
+    scpopts = DEFAULT_SSH_OPTS + direct_mux_opts + scp_args(args.identity, args.port)
+
+    # Rsync transport reuses the master via `-O proxy` when multiplexing
+    # is active (works on Windows for the file push, unlike direct exec).
+    rsync_extra: list[str] = []
+    if mux_socket:
+        rsync_extra = ["-o", f"ControlPath={to_msys_path(mux_socket)}", "-O", "proxy"]
 
     try:
-        return _deploy(args, sshopts, scpopts)
+        return _deploy(args, tools, ssh_prefix, sshopts, scpopts, rsync_extra, sudo_password=sudo_password)
     finally:
         if mux_socket is not None:
-            subprocess.run(
-                ["ssh", "-o", f"ControlPath={mux_socket}", "-O", "exit", args.ssh_target],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-        if mux_dir is not None:
-            mux_dir.cleanup()
+            close_ssh_master(tools.ssh, args.ssh_target, mux_socket)
+            try:
+                Path(mux_socket).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if password_file is not None:
+            try:
+                os.unlink(password_file)
+            except OSError:
+                pass
 
 
-def _deploy(args: argparse.Namespace, sshopts: list[str], scpopts: list[str]) -> int:
-    """Run the actual deploy flow: pre-flight check, interview, push, bring up.
+def _deploy(
+    args: argparse.Namespace,
+    tools: SshTools,
+    ssh_prefix: list[str],
+    sshopts: list[str],
+    scpopts: list[str],
+    rsync_extra: list[str],
+    *,
+    sudo_password: str | None,
+) -> int:
+    """Run the deploy flow: interview locally, then one ssh session does it all.
 
-    Split out from ``main`` so the multiplex master can be torn down in a
-    single ``finally`` regardless of where the flow exits.
+    The whole remote-side work (pre-flight + backup + file uploads via base64
+    heredocs + ``docker compose up -d`` + post-launch checks) goes through
+    ONE ``ssh user@host bash -s`` invocation. That's a single auth attempt
+    no matter how many remote commands the deploy actually runs, which keeps
+    fail2ban / sshguard happy on aggressive servers. The optional log tail
+    at the end is a separate ssh (since it's interactive) — adds at most
+    one more auth.
     """
-    print(f"Connecting to {args.ssh_target} (one auth prompt expected if no key auth)…")
-    print("Checking docker / docker compose on the remote…")
-    if not check_remote_docker(args.ssh_target, sshopts):
-        return 1
-    print("  OK")
-
     env_text: str | None = None
     routes_text: str | None = None
 
     if args.reuse:
-        print("\n--reuse: skipping interview; remote .env and routes.yml will be preserved.")
+        print("--reuse: skipping interview; remote .env and routes.yml will be preserved.")
     else:
         print("\nInterview (press Enter to accept defaults shown in brackets):\n")
-        acme_email = prompt("Let's Encrypt contact email")
-        dev1_host = prompt("dev1 public hostname (e.g. dev1.example.com)")
-        dev1_url = prompt("dev1 LAN target URL", "http://192.168.1.50:8080")
-        prod1_host = prompt("prod1 public hostname (e.g. prod1.example.com)")
-        prod1_url = prompt("prod1 LAN target URL", "http://192.168.1.51:8080")
+        default_email = get_git_email()
+        default_dev1_url = f"http://{get_local_ip()}:8080"
+
+        # Heuristic: if the SSH target looks like user@some.domain, use that
+        # domain as the default base for dev1 (so dev1.some.domain). prod1
+        # and the apache catch-all default to derivations from dev1, so a
+        # single edit to the dev1 prompt cascades to the rest.
+        ssh_domain = extract_ssh_target_domain(args.ssh_target)
+        default_dev1_host = f"dev1.{ssh_domain}" if ssh_domain else None
+
+        acme_email = prompt("Let's Encrypt contact email", default_email)
+        dev1_host = prompt("dev1 public hostname (e.g. dev1.example.com)", default_dev1_host)
+        dev1_url = resolve_url_host(normalize_url(prompt("dev1 LAN target URL", default_dev1_url)))
+        prod1_host = prompt("prod1 public hostname (e.g. prod1.example.com)", derive_prod1_host(dev1_host))
+        prod1_url = resolve_url_host(normalize_url(prompt("prod1 LAN target URL", "http://192.168.1.51:8080")))
+
+        # Apache catch-all narrowing. Default scope = the base domain
+        # extracted from dev1_host (so dev1.iva2k.com -> iva2k.com), which
+        # the rule covers along with every subdomain. User can supply a
+        # comma-separated list to add more domains, or blank to fall back
+        # to the wide-open `^.+$` regex (matches anything).
+        apache_default = extract_base_domain(dev1_host) or ""
+        apache_input = prompt(
+            "apache catch-all domains (comma-separated; covers bare + all subdomains; "
+            "'-' = any host)",
+            apache_default or None,
+            blank = "-"
+        )
+        apache_domains = [d.strip() for d in apache_input.split(",") if d.strip()] if apache_input else []
+        apache_rule = derive_catchall_rule(apache_domains)
+        apache_url = resolve_url_host(normalize_url(prompt("apache backend URL", "http://127.0.0.1:8080")))
+
+        # Optional fallback for hosts without DNS (IP probes, bot Host
+        # headers, etc.). Blank -> no fallback router -> Traefik returns 404
+        # for these. Configured -> fallback rewrites Host to the named
+        # default domain and forwards to Apache, mirroring Apache's
+        # default-vhost behaviour from before Traefik.
+        fb_hint = f" (e.g. {apache_domains[0]})" if apache_domains else ""
+        apache_default_domain = optional_prompt(
+            f"Default domain for hosts without DNS{fb_hint} (blank = 404 these requests)"
+        )
 
         env_text = render_env(acme_email)
         routes_template = (HERE / "dynamic" / "routes.yml").read_text(encoding="utf-8")
-        routes_text = render_routes(routes_template, dev1_host, dev1_url, prod1_host, prod1_url)
+        routes_text = render_routes(
+            routes_template,
+            dev1_host,
+            dev1_url,
+            prod1_host,
+            prod1_url,
+            apache_rule,
+            apache_url,
+            apache_default_domain,
+        )
 
         print("\nRendered .env:")
         for line in env_text.splitlines():
             print(f"  {line}")
         print("\nRouter / service summary:")
-        print(f"  dev1   {dev1_host}  →  {dev1_url}")
-        print(f"  prod1  {prod1_host}  →  {prod1_url}")
+        print(f"  dev1            {dev1_host}  ->  {dev1_url}")
+        print(f"  prod1           {prod1_host}  ->  {prod1_url}")
+        if apache_domains:
+            print(f"  apache          {', '.join(apache_domains)} (+subdomains)  ->  {apache_url}")
+        else:
+            print(f"  apache          ANY HOST (catch-all)  ->  {apache_url}")
+        if apache_default_domain:
+            print(f"  apache-default  unmatched hosts  ->  rewrite Host: {apache_default_domain}  ->  {apache_url}")
+        else:
+            print("  apache-default  unmatched hosts  ->  Traefik 404 (no fallback)")
 
         if not confirm(f"Push to {args.ssh_target}:{args.remote_dir} ?"):
             print("Aborted.")
             return 1
 
-    with TemporaryDirectory() as tmp:
-        staging = Path(tmp)
-        shutil.copy(HERE / "docker-compose.yml", staging / "docker-compose.yml")
-        shutil.copy(HERE / "README.md", staging / "README.md")
-        if not args.reuse:
-            (staging / "dynamic").mkdir()
-            assert env_text is not None and routes_text is not None
-            (staging / ".env").write_text(env_text, encoding="utf-8")
-            (staging / "dynamic" / "routes.yml").write_text(routes_text, encoding="utf-8")
+    # Assemble the file payload in memory. No staging dir / no rsync /
+    # no scp - the unified bash script base64-decodes each file directly
+    # into place on the remote, all inside the single ssh session.
+    files: list[tuple[str, bytes]] = [
+        ("docker-compose.yml", (HERE / "docker-compose.yml").read_bytes()),
+        ("README.md", (HERE / "README.md").read_bytes()),
+    ]
+    if not args.reuse:
+        assert env_text is not None and routes_text is not None
+        files += [
+            (".env", env_text.encode("utf-8")),
+            ("dynamic/routes.yml", routes_text.encode("utf-8")),
+        ]
 
-        print()
-        run(["ssh", *sshopts, args.ssh_target, f"mkdir -p '{args.remote_dir}/dynamic'"])
+    script = build_unified_deploy_script(
+        remote_dir=args.remote_dir,
+        sudo_password=sudo_password,
+        use_sudo=not args.no_sudo,
+        files=files,
+        do_backup=not args.reuse,
+        do_recreate=args.recreate,
+        no_up=args.no_up,
+    )
 
-        if not args.reuse:
-            print("\nBacking up existing remote configs:")
-            backup_remote_configs(args.ssh_target, sshopts, args.remote_dir)
+    print("\nRunning unified deploy (single ssh session)...\n")
+    rc = run_streaming_ssh(
+        [*ssh_prefix, tools.ssh, *sshopts, args.ssh_target, "bash", "-s"],
+        script,
+    )
 
-        run(
-            [
-                "scp",
-                *scpopts,
-                str(staging / "docker-compose.yml"),
-                str(staging / "README.md"),
-                f"{args.ssh_target}:{args.remote_dir}/",
-            ]
+    if rc == 10:
+        print("\n  docker missing on remote.", file=sys.stderr)
+        print(DOCKER_INSTALL_HELP, file=sys.stderr)
+        return 1
+    if rc == 11:
+        print("\n  docker compose plugin missing on remote.", file=sys.stderr)
+        print(DOCKER_INSTALL_HELP, file=sys.stderr)
+        return 1
+    if rc == 12:
+        print("\n  docker daemon socket not accessible by this user.", file=sys.stderr)
+        print(DOCKER_ACCESS_HELP, file=sys.stderr)
+        return 1
+    if rc == 13:
+        print(file=sys.stderr)
+        print(PORT_CONFLICT_HELP, file=sys.stderr)
+        # remediation hints inferred from the streamed output were already
+        # printed inline by the bash side; nothing more to add here unless
+        # we want to re-print apache/nginx-specific blocks.
+        return 1
+    if rc == 31:
+        print(
+            "\n  Traefik service was not found after 'docker compose up -d'.\n"
+            f"  Try: ssh {args.ssh_target} 'cd {args.remote_dir} && docker compose down && docker compose up -d'",
+            file=sys.stderr,
         )
-        if not args.reuse:
-            run(
-                [
-                    "scp",
-                    *scpopts,
-                    str(staging / ".env"),
-                    f"{args.ssh_target}:{args.remote_dir}/",
-                ]
-            )
-            run(
-                [
-                    "scp",
-                    *scpopts,
-                    str(staging / "dynamic" / "routes.yml"),
-                    f"{args.ssh_target}:{args.remote_dir}/dynamic/",
-                ]
-            )
-
-    print(f"\nFiles installed at {args.ssh_target}:{args.remote_dir}")
+        return 1
+    if rc == 32:
+        print(
+            "\n  Traefik container is present but not in 'running' state.\n"
+            "  The filtered log block above should show the cause.",
+            file=sys.stderr,
+        )
+        return 1
+    if rc == 40:
+        print("\n  docker compose up -d returned non-zero - see output above.", file=sys.stderr)
+        return 1
+    if rc == 255:
+        print(
+            "\n  ssh transport-level failure during the unified deploy.\n"
+            "  Causes: ISP / fail2ban / network blip. Verify SSH manually:\n"
+            f"    ssh {args.ssh_target} true",
+            file=sys.stderr,
+        )
+        return 1
+    if rc != 0:
+        print(f"\n  Unified deploy script exited with rc={rc}.", file=sys.stderr)
+        return 1
 
     if args.no_up:
-        print("\nSkipping bring-up. To start the stack manually:")
+        print("\nFiles pushed; bring-up skipped (--no-up). To start the stack:")
         print(f"  ssh {args.ssh_target} 'cd {args.remote_dir} && docker compose up -d'")
         return 0
-
-    print("\nStarting the stack…")
-    run(["ssh", *sshopts, args.ssh_target, f"cd '{args.remote_dir}' && docker compose up -d"])
 
     if args.no_logs:
         return 0
@@ -383,7 +2027,13 @@ def _deploy(args: argparse.Namespace, sshopts: list[str], scpopts: list[str]) ->
     print("\nTailing Traefik logs (Ctrl-C to exit):")
     try:
         subprocess.run(
-            ["ssh", *sshopts, args.ssh_target, f"cd '{args.remote_dir}' && docker compose logs -f --tail=50 traefik"],
+            [
+                *ssh_prefix,
+                tools.ssh,
+                *sshopts,
+                args.ssh_target,
+                f"cd {args.remote_dir} && docker compose logs -f --tail=50 traefik",
+            ],
             check=False,
         )
     except KeyboardInterrupt:
