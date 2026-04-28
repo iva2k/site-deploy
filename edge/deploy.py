@@ -1876,7 +1876,7 @@ def build_unified_deploy_script(
     add('command -v docker >/dev/null 2>&1 || { echo "  FAIL: docker not installed"; exit 10; }')
     add('docker compose version >/dev/null 2>&1 || { echo "  FAIL: docker compose plugin missing"; exit 11; }')
     add(
-        'docker info >/dev/null 2>&1 || '
+        "docker info >/dev/null 2>&1 || "
         '{ echo "  FAIL: docker daemon socket not accessible (user not in docker group?)"; exit 12; }'
     )
     add('echo "  docker + compose OK"')
@@ -2434,9 +2434,9 @@ def _deploy(
     # alone (the interview is skipped, so per-domain overrides come
     # straight from config.apache.domains[].tls_mode/dns_provider).
     if args.reuse:
-        reuse_tls_mode = str(
-            config_get(config, "acme.tls_mode") or config_get(config, "tls_mode") or "http-01"
-        ).strip().lower()
+        reuse_tls_mode = (
+            str(config_get(config, "acme.tls_mode") or config_get(config, "tls_mode") or "http-01").strip().lower()
+        )
         reuse_dns_provider_raw = config_get(config, "acme.dns_provider") or config_get(config, "dns_provider")
         reuse_dns_provider = str(reuse_dns_provider_raw).strip() if reuse_dns_provider_raw else None
         # Walk apache.domains to capture per-entry overrides; dev1/prod1

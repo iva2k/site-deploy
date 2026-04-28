@@ -124,7 +124,10 @@ Each LAN target just needs to listen on plain HTTP at the port wired into `dynam
 
 ### dev1, prod1, … on the LAN
 
-* Pick a stable address for the host (DHCP reservation, static IP, or mDNS hostname like `laptop.local`) and put the URL in `dynamic/routes.yml`.
+* **Pin each target to a stable LAN address.** `dynamic/routes.yml` records the *IP* (deploy.py resolves any hostname you enter to its current IP at deploy time), so if DHCP later hands the host a different lease, Traefik will keep forwarding to the old address and the route silently 502s. Pick one of:
+  * **DHCP reservation (recommended)** on your router (MAC-pinned lease — host stays on auto-config but always gets the same IP).
+  * **Static IP** on the host itself (clearest; survives router reboots and config wipes).
+  * **mDNS hostname** like `laptop.local` — only works if the Traefik container can resolve it; deploy.py converts mDNS → IP at render time, so this still pins to whatever IP the host had when you deployed. Re-run deploy.py after the IP changes.
 * Bind the service on plain HTTP at the chosen port. Anything that speaks HTTP works — a dev server, a containerised app, a static-file server, etc.
 * When a target is offline, Traefik returns `502` / `503` for that hostname while the others keep working.
 
