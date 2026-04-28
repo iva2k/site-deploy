@@ -2,29 +2,26 @@
 """Deploy the LAN edge Traefik stack to a remote server over SSH.
 
 Interviews the operator for site-specific values (ACME email, public
-hostnames, LAN target URLs), renders a patched copy of the lan-edge/ files
-in a temp directory, and pushes them to the server. Optionally runs
-``docker compose up -d`` on the remote and tails the Traefik logs.
+hostnames, LAN target URLs), assembles the lan-edge/ files in memory,
+and pushes them to the server inside a single ssh+bash session that
+also runs ``docker compose up -d`` and post-launch checks. One auth
+attempt for the whole deploy keeps fail2ban / sshguard happy on
+aggressive servers.
 
-Tooling discovery: the script looks for ``rsync`` first; if found, it uses
-``ssh`` / ``scp`` from the same directory. On Windows, MSYS2 / Cygwin /
-Git-Bash all ship rsync alongside their own ssh, so finding "ssh next to
-rsync" reliably picks the toolchain-correct ssh instead of whatever's
-first on PATH (which on Windows is often the broken native OpenSSH).
-When rsync is found, the script uses it for the file push (faster, single
-round trip, --mkpath creates remote dirs); otherwise it falls back to
-per-file scp. Disable rsync explicitly with ``--no-rsync``.
+Tooling discovery: the script needs only ``ssh`` (and optionally
+``sshpass`` for one-prompt password auth). On Windows, MSYS2 / Cygwin /
+Git-Bash all ship ``rsync`` alongside their own ssh, so finding "ssh
+next to rsync" reliably picks the toolchain-correct ssh instead of
+whatever's first on PATH (which on Windows is often the broken native
+OpenSSH). ``rsync`` itself isn't used for file transfer - files are
+base64-encoded into the bash script and decoded on the remote.
 
 SSH connection multiplexing: a master connection is opened up front
 (``ssh -M -f -N``, one password / 2FA prompt), verified with
-``ssh -O check``, and used by rsync via ``-e "ssh ... -O proxy"`` for
-clean stdio pass-through. The master is torn down on exit. Direct ssh
-exec commands (mkdir, docker compose, log tail) try to attach to the
-master too on Linux / macOS, but on Windows AF_UNIX socket semantics
-make slave attach unreliable for exec sessions even when rsync
-transport works fine - so on Windows the script bundles all pre-rsync
-remote work (docker / kvm checks + config backup) into one ssh call to
-minimise prompts. For zero prompts on any platform, use ssh-agent +
+``ssh -O check``, then reused for follow-up commands (the optional log
+tail). The master is torn down on exit. On Windows, direct slave
+attach is unreliable, so the deploy bundles all remote work into one
+ssh call regardless. For zero prompts on any platform, use ssh-agent +
 public-key auth.
 
 Usage:
@@ -33,7 +30,6 @@ Usage:
     python deploy.py edge-host -i ~/.ssh/id_ed25519 -p 2222
     python deploy.py edge-host --reuse                 # keep remote .env / routes.yml
     python deploy.py edge-host --no-multiplex          # one prompt per command
-    python deploy.py edge-host --no-rsync              # use scp even if rsync is available
 """
 
 from __future__ import annotations
@@ -42,6 +38,7 @@ import argparse
 import base64
 import getpass
 import ipaddress
+import json
 import os
 import platform
 import re
@@ -56,6 +53,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -195,16 +193,16 @@ KVM_INFO = """\
 class SshTools:
     """Discovered local toolchain.
 
-    ``rsync`` and ``sshpass`` may be None. ``ssh`` and ``scp`` are chosen
-    near rsync if rsync is found, else from PATH. ``sshpass`` is searched
-    the same way; when present and password auth is needed, every ssh /
-    scp / rsync invocation is prefixed with ``sshpass -f <pwd_file>`` so
-    the user is prompted for the password exactly once.
+    ``sshpass`` may be None. ``ssh`` is chosen from PATH (or near
+    ``rsync`` on Windows where MSYS2 / Cygwin / Git-Bash bundle their
+    own ssh next to rsync — taking ssh from there avoids the broken
+    Windows-native OpenSSH). ``sshpass`` is searched the same way;
+    when present and password auth is needed, every ssh invocation is
+    prefixed with ``sshpass -f <pwd_file>`` so the user is prompted
+    for the password exactly once.
     """
 
-    rsync: str | None
     ssh: str
-    scp: str
     sshpass: str | None
 
 
@@ -234,6 +232,223 @@ def to_msys_path(p: str) -> str:
     return p.replace("\\", "/")
 
 
+def load_config(path: Path) -> dict:
+    """Load a deploy config file.
+
+    Format chosen by file extension:
+
+    * ``.toml``  — stdlib ``tomllib`` (Python 3.11+).
+    * ``.json``  — stdlib ``json``.
+    * ``.yaml`` / ``.yml`` — requires PyYAML (``pip install pyyaml``); raises
+      ``SystemExit`` with an actionable error if it's missing, since the
+      project as a whole is otherwise stdlib-only.
+
+    The schema is documented in the README "TLS / Let's Encrypt" section
+    and read back by ``apply_config()``. This function only loads the
+    file - validation happens at point of use.
+
+    Returns the parsed top-level mapping. Raises SystemExit on parse
+    error or unsupported format.
+    """
+    if not path.exists():
+        raise SystemExit(f"Config file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix == ".toml":
+        try:
+            import tomllib  # type: ignore[import-not-found]  # pylint: disable=import-outside-toplevel
+        except ImportError:
+            raise SystemExit("TOML config requires Python 3.11+ (stdlib tomllib).") from None
+        try:
+            return tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise SystemExit(f"TOML parse error in {path}: {e}") from None
+    if suffix == ".json":
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"JSON parse error in {path}: {e}") from None
+    if suffix in (".yaml", ".yml"):
+        try:
+            import yaml  # pylint: disable=import-outside-toplevel
+        except ImportError:
+            # Print the actual interpreter so the user can install into the
+            # right one. On Windows MSYS2 the shebang `python3` resolves to
+            # /usr/bin/python3.exe, which often differs from the `python`
+            # that `pip install pyyaml` targeted.
+            raise SystemExit(
+                "YAML config requires PyYAML, and it isn't installed for the\n"
+                "interpreter running deploy.py:\n\n"
+                f"  {sys.executable}\n\n"
+                "Install it for that interpreter:\n\n"
+                f'  "{sys.executable}" -m pip install pyyaml\n\n'
+                "Or invoke deploy.py via a different interpreter (e.g. one in your\n"
+                "conda env where pyyaml is already installed):\n\n"
+                "  python lan-edge/deploy.py ...\n\n"
+                "Or rewrite the config as TOML / JSON - the schema is identical and\n"
+                "both formats work with stdlib alone."
+            ) from None
+        try:
+            return yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise SystemExit(f"YAML parse error in {path}: {e}") from None
+    raise SystemExit(f"Unsupported config format '{suffix}' (use .toml / .json / .yaml).")
+
+
+def config_get(config: dict, path: str, default: Any = None) -> Any:
+    """Look up a nested value in a config dict by dotted path.
+
+    ``config_get(cfg, "apache.url")`` returns ``cfg["apache"]["url"]`` if both
+    keys exist, else ``default``. Empty strings count as "absent" too — the
+    interview should still prompt for a blank field rather than treat it as
+    "no this is intentionally empty". Use ``"-"`` in the config (or in
+    interactive input) to mean "deliberately blank" where that semantically
+    matters (currently only the apache-domains "any host" override).
+
+    Return type is ``Any`` so callers can pipe the result straight into
+    typed functions (``normalize_url(str)``, ``render_routes(... str ...)``)
+    without per-call casts. Caller is responsible for the eventual shape
+    (``apache.domains`` is a list, ``apache.url`` is a str, etc.); a
+    YAML/TOML schema mismatch surfaces as a runtime error in the
+    consuming function.
+    """
+    cur: Any = config
+    for key in path.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    if cur == "":
+        return default
+    return cur
+
+
+def normalize_apache_domains_config(raw) -> list[dict]:
+    """Normalize the apache.domains config into a uniform structure.
+
+    Accepts both shorthand and full forms:
+
+      domains:
+        - example.com                            # shorthand string
+        - main: otherdomain.com                  # full form
+          sans: [www.otherdomain.com]
+          tls_mode: dns-01-wildcard              # optional per-domain override
+          dns_provider: cloudflare               # required iff tls_mode == dns-01-wildcard
+
+    Returns a list of dicts, each with ``main`` (str), ``sans`` (list[str]),
+    and optional ``tls_mode`` / ``dns_provider`` (str | None). Shorthand
+    strings get an auto-derived ``www.<main>`` SAN and inherit the global
+    tls_mode. Empty / missing input returns an empty list (= "any host"
+    catch-all without cert provisioning).
+
+    Per-entry ``tls_mode`` / ``dns_provider`` overrides the global
+    ``acme.tls_mode`` / ``acme.dns_provider``. This lets you mix providers
+    (e.g. example.com via Namecheap DNS-01, mydomain.com via Cloudflare
+    DNS-01, otherdomain.com via HTTP-01) in one deploy.
+    """
+    if not raw:
+        return []
+    if not isinstance(raw, list):
+        raise SystemExit("apache.domains must be a list.")
+    out: list[dict] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            d = entry.strip()
+            if not d:
+                continue
+            out.append({"main": d, "sans": [f"www.{d}"], "tls_mode": None, "dns_provider": None})
+            continue
+        if not isinstance(entry, dict) or "main" not in entry:
+            raise SystemExit(f"apache.domains entry must be a string or {{main, sans?}} dict; got {entry!r}")
+        main = str(entry["main"]).strip()
+        if not main:
+            raise SystemExit("apache.domains entry has empty main.")
+        sans = entry.get("sans") or []
+        if isinstance(sans, str):
+            sans = [sans]
+        sans_clean = [str(s).strip() for s in sans if str(s).strip()]
+        tls_mode = entry.get("tls_mode")
+        if tls_mode is not None:
+            tls_mode = str(tls_mode).strip().lower() or None
+            if tls_mode not in (None, "http-01", "dns-01-wildcard"):
+                raise SystemExit(
+                    f"apache.domains[{main}].tls_mode must be 'http-01' or 'dns-01-wildcard'; got {tls_mode!r}"
+                )
+        dns_provider = entry.get("dns_provider")
+        if dns_provider is not None:
+            dns_provider = str(dns_provider).strip() or None
+        out.append({"main": main, "sans": sans_clean, "tls_mode": tls_mode, "dns_provider": dns_provider})
+    return out
+
+
+def resolver_name(tls_mode: str, dns_provider: str | None) -> str:
+    """Build the Traefik cert-resolver name for a given (tls_mode, dns_provider) pair.
+
+    Each distinct combination becomes its own resolver in docker-compose.yml
+    so routers can pick which one provisions their certs. Names are
+    derived deterministically so the same config always produces the
+    same resolver names (and the same on-disk acme-<name>.json files):
+
+      ("http-01", None)            -> "le-http"
+      ("dns-01-wildcard", "cloudflare") -> "le-dns-cloudflare"
+      ("dns-01-wildcard", "namecheap")  -> "le-dns-namecheap"
+
+    DNS provider names are slugified: lowercase, non-alphanumeric runs
+    collapse to a single ``-``. Lego provider names are well-behaved
+    already (``cloudflare``, ``route53``, ``gandiv5``) but slugifying
+    keeps things robust against typos like ``Cloud Flare``.
+    """
+    tls_mode = (tls_mode or "").strip().lower()
+    if tls_mode == "http-01":
+        return "le-http"
+    if tls_mode == "dns-01-wildcard":
+        if not dns_provider:
+            raise SystemExit(
+                "tls_mode=dns-01-wildcard requires a dns_provider. "
+                "Common values: cloudflare, route53, digitalocean, desec, "
+                "hetzner, namecheap. See https://go-acme.github.io/lego/dns/ "
+                "for the full list."
+            )
+        slug = re.sub(r"[^a-z0-9]+", "-", dns_provider.strip().lower()).strip("-")
+        if not slug:
+            raise SystemExit(f"dns_provider {dns_provider!r} slugifies to empty.")
+        return f"le-dns-{slug}"
+    raise SystemExit(f"Unsupported tls_mode {tls_mode!r}. Use http-01 or dns-01-wildcard.")
+
+
+def effective_tls_for_entry(entry, default_tls_mode: str, default_dns_provider: str | None) -> tuple[str, str | None]:
+    """Resolve a domain entry's effective (tls_mode, dns_provider).
+
+    Per-entry override wins; otherwise inherits the global defaults from
+    ``acme.tls_mode`` / ``acme.dns_provider``. Bare-string entries (from
+    the interactive prompt) always inherit the global defaults.
+
+    Returns ``(tls_mode, dns_provider)``. The provider is ``None`` for
+    HTTP-01 (it's unused). For DNS-01 it must be set; an unset provider
+    when one is required raises in ``resolver_name``.
+    """
+    if isinstance(entry, dict):
+        tm = entry.get("tls_mode") or default_tls_mode
+        dp = entry.get("dns_provider") or (default_dns_provider if tm == "dns-01-wildcard" else None)
+        return (tm, dp if tm == "dns-01-wildcard" else None)
+    return (default_tls_mode, default_dns_provider if default_tls_mode == "dns-01-wildcard" else None)
+
+
+def collect_resolvers(specs: list[tuple[str, str | None]]) -> dict[str, tuple[str, str | None]]:
+    """Collect distinct cert-resolvers needed across a deploy.
+
+    Input is a list of ``(tls_mode, dns_provider)`` tuples (one per
+    domain that needs a cert: dev1, prod1, plus each apache entry).
+    Output is ``{resolver_name: (tls_mode, dns_provider)}``, deduplicated
+    and ordered by first appearance for stable rendering.
+    """
+    resolvers: dict[str, tuple[str, str | None]] = {}
+    for tls_mode, dns_provider in specs:
+        name = resolver_name(tls_mode, dns_provider)
+        if name not in resolvers:
+            resolvers[name] = (tls_mode, dns_provider)
+    return resolvers
+
+
 def find_app(name: str, near_dir: Path | None) -> str | None:
     """Find an executable, preferring ``near_dir`` then PATH.
 
@@ -249,29 +464,26 @@ def find_app(name: str, near_dir: Path | None) -> str | None:
 
 
 def find_tools() -> SshTools:
-    """Locate ssh / scp / rsync, preferring tools near each other.
+    """Locate ssh + optional sshpass, preferring MSYS-toolchain-mates on Windows.
 
-    ``rsync`` only ships in MSYS2 / Cygwin / Git-Bash toolchains on
-    Windows, so finding ``rsync`` and then taking ssh / scp from the same
-    directory yields the toolchain-correct binaries in those environments.
-    On Linux / macOS rsync and ssh both live in /usr/bin so this is a
-    no-op. Falls back to PATH lookup when rsync is absent.
+    On MSYS2 / Cygwin / Git-Bash, ``rsync`` lives next to a working ssh
+    that's compatible with this script's heredoc-over-stdin approach;
+    Windows-native OpenSSH (often first on PATH) breaks that with
+    ``getsockname failed: Not a socket``. So if ``rsync`` is found,
+    ssh is taken from the same directory; otherwise from PATH.
 
-    Aborts the script if ssh or scp cannot be found at all.
+    Aborts the script if ssh cannot be found.
     """
     rsync = shutil.which("rsync")
     near_dir = Path(rsync).parent if rsync else None
 
     ssh = find_app("ssh", near_dir)
-    scp = find_app("scp", near_dir)
     sshpass = find_app("sshpass", near_dir)
 
     if not ssh:
         raise SystemExit("ssh not found on PATH; install OpenSSH client.")
-    if not scp:
-        raise SystemExit("scp not found on PATH; install OpenSSH client.")
 
-    return SshTools(rsync=rsync, ssh=ssh, scp=scp, sshpass=sshpass)
+    return SshTools(ssh=ssh, sshpass=sshpass)
 
 
 def get_local_ip() -> str:
@@ -364,14 +576,14 @@ def derive_prod1_host(dev1_host: str) -> str | None:
     """
     for prefix in ("dev1.", "dev."):
         if dev1_host.startswith(prefix):
-            return "prod1." + dev1_host[len(prefix):]
+            return "prod1." + dev1_host[len(prefix) :]
     return None
 
 
 def extract_base_domain(host: str) -> str | None:
     """Naive base-domain extractor: take the last two labels.
 
-    ``dev1.iva2k.com`` -> ``iva2k.com``. Doesn't handle multi-level public
+    ``dev1.example.com`` -> ``example.com``. Doesn't handle multi-level public
     suffixes like ``co.uk`` (would need a PSL); the user can override the
     default in the prompt if the heuristic guesses wrong.
     """
@@ -401,7 +613,7 @@ def extract_ssh_target_domain(ssh_target: str) -> str | None:
     return target
 
 
-def build_apache_fallback(default_domain: str | None) -> tuple[str, str]:
+def build_apache_fallback(default_domain: str | None, default_resolver: str) -> tuple[str, str]:
     """Build the apache-default fallback router and matching middleware YAML.
 
     The fallback router catches any host that didn't match a more specific
@@ -409,6 +621,12 @@ def build_apache_fallback(default_domain: str | None) -> tuple[str, str]:
     to Apache. This lets Apache's default vhost serve requests that hit
     the IP without proper DNS (direct-IP probes, scanners with bogus Host
     headers, etc.) just like it would have before Traefik.
+
+    The fallback's cert is served by ``default_resolver`` (typically the
+    same resolver that handles ``default_domain`` in the main apache
+    routers). ``tls.domains.main`` pins the cert to ``default_domain``
+    so Traefik doesn't try to provision certs for whatever bogus host
+    the request actually carried.
 
     Returns a (router_block, middleware_block) tuple of YAML snippets to
     splice into the rendered routes.yml. Both empty strings when
@@ -421,9 +639,6 @@ def build_apache_fallback(default_domain: str | None) -> tuple[str, str]:
     # Rewrites Host header to '{default_domain}' so Apache serves these
     # with its default vhost. priority 1 keeps it strictly below the
     # specific apache router (which has its own narrowed HostRegexp).
-    # tls.domains.main pins the served cert to the configured default
-    # domain - Traefik won't try to provision a cert for the bogus host
-    # the request actually carried.
     apache-default:
       rule: "HostRegexp(`.+`)"
       priority: 1
@@ -433,7 +648,7 @@ def build_apache_fallback(default_domain: str | None) -> tuple[str, str]:
       middlewares:
         - rewrite-default-host
       tls:
-        certResolver: le
+        certResolver: {default_resolver}
         domains:
           - main: '{default_domain}'"""
     middleware_block = f"""  middlewares:
@@ -444,22 +659,184 @@ def build_apache_fallback(default_domain: str | None) -> tuple[str, str]:
     return router_block, middleware_block
 
 
-def derive_catchall_rule(domains: list[str]) -> str:
-    """Build a Traefik v3 router rule matching each base domain + its subdomains.
+def _hostregexp_for_bases(bases: list[str]) -> str:
+    """Build a Traefik v3 HostRegexp matching ``bases`` and any subdomain depth.
 
-    ``["iva2k.com"]`` -> ``HostRegexp(`^(.+\\.)?iva2k\\.com$`)`` (matches the
+    ``["example.com"]`` -> ``HostRegexp(`^(.+\\.)?example\\.com$`)`` (matches the
     bare domain and any depth of subdomain). Multiple domains are OR'd
-    inside one regex. An empty list returns the wide-open ``^.+$`` which
-    matches anything (lets the user opt out of narrowing).
+    inside one regex. Empty list returns the wide-open ``^.+$``.
     """
-    cleaned = [d.strip() for d in domains if d.strip()]
-    if not cleaned:
+    if not bases:
         return "HostRegexp(`^.+$`)"
-    escaped = [re.escape(d) for d in cleaned]
+    escaped = [re.escape(d) for d in bases]
     if len(escaped) == 1:
         return f"HostRegexp(`^(.+\\.)?{escaped[0]}$`)"
     alt = "|".join(escaped)
     return f"HostRegexp(`^(.+\\.)?({alt})$`)"
+
+
+def build_apache_routers_yaml(
+    domains_struct: list[dict],
+    default_tls_mode: str,
+    default_dns_provider: str | None,
+) -> tuple[str, dict[str, tuple[str, str | None]]]:
+    """Emit the apache router(s) YAML block, grouped by resolver.
+
+    Each entry in ``domains_struct`` carries an effective (tls_mode,
+    dns_provider) - either explicit override fields or inherited from
+    the global defaults. Entries with the same resolver name share a
+    router; entries with different resolvers get their own router each.
+
+    Returns ``(yaml_block, resolvers_used)``:
+
+    * ``yaml_block`` - 4-space-indented YAML containing one or more
+      ``apache:``/``apache-le-...:`` router blocks.
+    * ``resolvers_used`` - ``{name: (tls_mode, dns_provider)}`` of every
+      resolver referenced. Caller merges this with dev1/prod1 resolvers
+      before passing to ``render_compose``.
+
+    Single-resolver case (the common one): the router is named ``apache``
+    for backward-readability with old logs. Multi-resolver case: each
+    router gets a stable name like ``apache-le-http`` or
+    ``apache-le-dns-cloudflare`` so log grep stays meaningful.
+
+    Empty ``domains_struct`` returns an empty string and an empty
+    resolver dict - no apache router is emitted, the catch-all goes
+    away (or the user can wire one manually).
+    """
+    if not domains_struct:
+        return "", {}
+
+    # Group by resolver. Use a list-of-pairs structure so order is
+    # preserved for stable YAML output.
+    groups: dict[str, list[dict]] = {}
+    resolvers: dict[str, tuple[str, str | None]] = {}
+    for entry in domains_struct:
+        tls_mode, dns_provider = effective_tls_for_entry(entry, default_tls_mode, default_dns_provider)
+        name = resolver_name(tls_mode, dns_provider)
+        if name not in resolvers:
+            resolvers[name] = (tls_mode, dns_provider)
+            groups[name] = []
+        groups[name].append(entry)
+
+    blocks: list[str] = []
+    multi = len(groups) > 1
+    for name, entries in groups.items():
+        bases = [e["main"] for e in entries]
+        rule = _hostregexp_for_bases(bases)
+        router_id = name.replace("le-", "apache-", 1) if multi else "apache"
+        # tls.domains entries carry the SANs from each entry, with the
+        # mode-appropriate auto-SAN (www. for http-01, *. for dns-01).
+        tls_mode, _ = resolvers[name]
+        domain_lines: list[str] = []
+        for e in entries:
+            main = e["main"]
+            sans = list(e.get("sans") or [])
+            if tls_mode == "dns-01-wildcard":
+                wildcard = f"*.{main}"
+                # *.<main> covers any single-label subdomain of <main>, so
+                # any SAN of the form <label>.<main> is redundant. LE
+                # rejects requests with both: "Domain name X is redundant
+                # with a wildcard domain in the same request". Drop those
+                # and keep deeper subdomains (foo.bar.<main>) which the
+                # wildcard does NOT cover.
+                suffix = f".{main}"
+                sans = [
+                    s
+                    for s in sans
+                    if not (s.endswith(suffix) and "." not in s[: -len(suffix)] and not s.startswith("*"))
+                ]
+                if wildcard not in sans:
+                    sans.append(wildcard)
+            elif not sans:
+                sans = [f"www.{main}"]
+            domain_lines.append(f"          - main: '{main}'")
+            if sans:
+                sans_yaml = ", ".join(f"'{s}'" for s in sans)
+                domain_lines.append(f"            sans: [{sans_yaml}]")
+        domains_block = "\n".join(domain_lines)
+        block = (
+            f"    # ---------- {router_id}: catch-all -> host-side Apache "
+            f"(resolver {name}) ----------\n"
+            f"    {router_id}:\n"
+            f"      rule: '{rule}'\n"
+            f"      priority: 1\n"
+            f"      entryPoints:\n"
+            f"        - websecure\n"
+            f"      service: apache\n"
+            f"      tls:\n"
+            f"        certResolver: {name}\n"
+            f"        domains:\n"
+            f"{domains_block}"
+        )
+        blocks.append(block)
+    return "\n\n".join(blocks), resolvers
+
+
+def build_acme_challenge_block(resolvers: dict[str, tuple[str, str | None]]) -> str:
+    """Build the ACME challenge command-line flags for one or more resolvers.
+
+    Returns the multi-line YAML fragment that goes under the traefik
+    service's ``command:`` list, indented to match (6 spaces). One block
+    of flags per resolver name:
+
+      --certificatesresolvers.<name>.acme.email=...
+      --certificatesresolvers.<name>.acme.storage=/letsencrypt/<name>.json
+      --certificatesresolvers.<name>.acme.{httpchallenge|dnschallenge}=...
+
+    Each resolver gets its own ``acme-<name>.json`` storage so HTTP-01
+    and per-provider DNS-01 caches don't collide. ``ACME_EMAIL`` is
+    shared across all resolvers (single contact email per deploy).
+
+    Two challenge types:
+
+    * ``http-01`` — HTTP-01 challenge on port 80. Per-host certs.
+      Requires :80 reachable; no DNS credentials needed.
+
+    * ``dns-01-wildcard`` — DNS-01 challenge via lego's DNS plugin.
+      Wildcard certs, works behind firewalled :80. Requires the
+      provider's API credentials in env vars (drop them in ``.env``;
+      they pass through via ``env_file``).
+    """
+    if not resolvers:
+        raise SystemExit("No cert resolvers requested - at least one domain must want a cert.")
+    parts: list[str] = []
+    for name, (tls_mode, dns_provider) in resolvers.items():
+        # Per-resolver email + storage. ACME_EMAIL is one variable shared
+        # by all resolvers; storage is per-resolver to avoid collision.
+        parts.append(f'      - "--certificatesresolvers.{name}.acme.email=${{ACME_EMAIL:?set ACME_EMAIL in .env}}"')
+        parts.append(f'      - "--certificatesresolvers.{name}.acme.storage=/letsencrypt/acme-{name}.json"')
+        if tls_mode == "http-01":
+            parts.append(f'      - "--certificatesresolvers.{name}.acme.httpchallenge=true"')
+            parts.append(f'      - "--certificatesresolvers.{name}.acme.httpchallenge.entrypoint=web"')
+        elif tls_mode == "dns-01-wildcard":
+            if not dns_provider:
+                raise SystemExit(f"resolver {name!r} is dns-01-wildcard but missing dns_provider.")
+            parts.append(f'      - "--certificatesresolvers.{name}.acme.dnschallenge=true"')
+            parts.append(f'      - "--certificatesresolvers.{name}.acme.dnschallenge.provider={dns_provider}"')
+            # 120s gives most public DNS resolvers time to converge before
+            # lego asks LE to validate. Lower for fast providers, raise
+            # if you hit "TXT record not found" on validation. The flag
+            # name is `propagation.delaybeforechecks` (plural) since lego
+            # renamed it from the deprecated `delaybeforecheck`; takes a
+            # Go duration string.
+            parts.append(
+                f'      - "--certificatesresolvers.{name}.acme.dnschallenge.propagation.delaybeforechecks=120s"'
+            )
+        else:
+            raise SystemExit(f"Unsupported tls_mode {tls_mode!r} for resolver {name!r}.")
+    return "\n".join(parts)
+
+
+def render_compose(template: str, resolvers: dict[str, tuple[str, str | None]]) -> str:
+    """Render docker-compose.yml with one or more ACME resolver blocks.
+
+    Replaces the ``# __ACME_CHALLENGE__`` marker (at 6-space indent under
+    ``command:``) with the combined resolver flags. The rest of the
+    file is passed through unchanged.
+    """
+    block = build_acme_challenge_block(resolvers)
+    return template.replace("      # __ACME_CHALLENGE__", block)
 
 
 def prompt(label: str, default: str | None = None, blank: str | None = None) -> str:
@@ -467,11 +844,12 @@ def prompt(label: str, default: str | None = None, blank: str | None = None) -> 
 
     Enter alone returns the default (when one is given), which makes it
     impossible to express "deliberately blank" by pressing Enter while a
-    default is shown. To override a default with empty string, type a
-    single dash ``-`` and press Enter - that's the "blank" sentinel and
-    returns ``""``. ``-`` isn't a valid value for any of the prompts
-    that accept this (DNS labels, paths, emails all start with letters /
-    digits), so reuse is unambiguous.
+    default is shown. To override a default with empty string, the caller
+    can pass a ``blank=`` sentinel string the user can type to mean
+    "really, blank" — typically ``"-"`` for prompts where empty input
+    has its own semantics (e.g. apache catch-all "match any host"). The
+    sentinel is per-call so the label can mention it: passing
+    ``blank="-"`` lets the prompt say ``'-' = match any host``.
     """
     suffix = f" [{default}]" if default else ""
     while True:
@@ -501,49 +879,146 @@ def confirm(label: str) -> bool:
     return input(f"\n{label} [y/N] ").strip().lower() == "y"
 
 
-def render_env(acme_email: str) -> str:
-    """Return the contents of a fresh .env with the supplied ACME email."""
-    return (
-        "# Rendered by lan-edge/deploy.py. Edit on the server to change values.\n"
-        f"ACME_EMAIL={acme_email}\n"
-        "TRAEFIK_DASHBOARD_AUTH=\n"
-    )
+def _parse_env_keys(text: str) -> set[str]:
+    """Return the set of variable names defined in a .env file body.
+
+    Treats anything matching ``KEY=...`` at start-of-line (after optional
+    whitespace) as a definition; ignores blank lines and ``#`` comments.
+    Doesn't try to be a full POSIX env-file parser - just enough to
+    decide whether ``render_env`` should add its own line for a given
+    key or defer to the local file.
+    """
+    keys: set[str] = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" in stripped:
+            keys.add(stripped.split("=", 1)[0].strip())
+    return keys
+
+
+def render_env(acme_email: str, local_env_path: Path | None = None) -> str:
+    """Build the .env body that gets pushed to the remote.
+
+    Always emits ``ACME_EMAIL`` (from the interview / config) and an
+    empty ``TRAEFIK_DASHBOARD_AUTH=`` placeholder, unless either is
+    already defined in ``local_env_path`` - in which case the local
+    file's value is preserved verbatim (comments included) and the
+    rendered line is omitted.
+
+    If ``local_env_path`` exists and is non-empty, its full contents
+    follow the rendered header, separated by a marker comment. Useful
+    for keeping DNS provider secrets (``CLOUDFLARE_DNS_API_TOKEN``,
+    ``NAMECHEAP_API_KEY``, ``ZONEEDIT_AUTH_TOKEN``, etc.) under local
+    version control of the host running deploy.py - drop them in
+    ``lan-edge/.env`` (which is gitignored) and they get pushed
+    alongside the rest of the deploy on every run.
+    """
+    local_text = ""
+    local_keys: set[str] = set()
+    if local_env_path is not None and local_env_path.exists():
+        local_text = local_env_path.read_text(encoding="utf-8")
+        local_keys = _parse_env_keys(local_text)
+
+    parts = ["# Rendered by lan-edge/deploy.py. Edit on the server to change values."]
+    if "ACME_EMAIL" not in local_keys:
+        parts.append(f"ACME_EMAIL={acme_email}")
+    if "TRAEFIK_DASHBOARD_AUTH" not in local_keys:
+        parts.append("TRAEFIK_DASHBOARD_AUTH=")
+
+    rendered = "\n".join(parts) + "\n"
+    if local_text:
+        # Trailing newline before the marker so the local file's first
+        # line doesn't run into the rendered header.
+        sep = "\n# --- Appended from local lan-edge/.env (kept gitignored) ---\n"
+        if not local_text.endswith("\n"):
+            local_text += "\n"
+        return rendered + sep + local_text
+    return rendered
 
 
 def render_routes(
     template: str,
     dev1_host: str,
     dev1_url: str,
+    dev1_resolver: str,
     prod1_host: str,
     prod1_url: str,
-    apache_rule: str,
+    prod1_resolver: str,
     apache_url: str,
     apache_default_domain: str | None,
-) -> str:
-    r"""Patch the placeholder hostnames, target URLs, and apache catch-all in routes.yml.
+    apache_domains_struct: list[dict],
+    default_tls_mode: str,
+    default_dns_provider: str | None,
+) -> tuple[str, dict[str, tuple[str, str | None]]]:
+    r"""Patch placeholder hostnames, target URLs, and apache router(s) in routes.yml.
 
-    The default rule (``rule: "HostRegexp(`^.+$`)"``, double-quoted YAML) is
-    replaced with a single-quoted YAML string carrying the user-narrowed
-    regex - single quotes preserve backslashes literally so the Go regex
-    ``\.`` (literal dot) survives YAML parsing.
+    Replaces:
 
-    ``apache_default_domain`` controls the no-DNS fallback router:
-    non-empty enables it (with a Host-rewrite middleware so Apache sees
-    the configured domain instead of the bogus original), empty leaves
-    the marker line replaced with an empty string so unmatched hosts
-    get 404 from Traefik.
+    * ``dev1.example.com`` / ``prod1.example.com`` with real hostnames.
+    * The placeholder LAN URLs with the resolved target URLs.
+    * ``__DEV1_RESOLVER__`` / ``__PROD1_RESOLVER__`` with each named
+      target's chosen cert resolver.
+    * ``    # __APACHE_ROUTERS__`` with one or more apache router blocks
+      (one per resolver group; see ``build_apache_routers_yaml``).
+    * ``    # __APACHE_FALLBACK_ROUTER__`` / ``  # __APACHE_FALLBACK_MIDDLEWARE__``
+      with the no-DNS fallback router/middleware (or empty when
+      ``apache_default_domain`` is None).
+    * The placeholder apache backend URL with the real one.
+
+    Returns ``(rendered_yaml, resolvers_used)``. ``resolvers_used`` is
+    every resolver name referenced anywhere in the file - dev1, prod1,
+    each apache group, and (if enabled) the apache-default fallback.
+    The caller passes this dict to ``render_compose`` so docker-compose.yml
+    declares the matching certificate resolvers.
     """
-    fb_router, fb_mw = build_apache_fallback(apache_default_domain)
-    return (
+    apache_routers_block, apache_resolvers = build_apache_routers_yaml(
+        apache_domains_struct, default_tls_mode, default_dns_provider
+    )
+
+    # Pick the fallback's resolver: prefer the resolver that already
+    # serves apache_default_domain (so the cert is shared), else the
+    # global default. Without this, fallback would need a separate cert
+    # provisioned just for the default-domain pin.
+    fallback_resolver = resolver_name(default_tls_mode, default_dns_provider)
+    if apache_default_domain:
+        for entry in apache_domains_struct:
+            if entry["main"] == apache_default_domain:
+                tm, dp = effective_tls_for_entry(entry, default_tls_mode, default_dns_provider)
+                fallback_resolver = resolver_name(tm, dp)
+                break
+
+    fb_router, fb_mw = build_apache_fallback(apache_default_domain, fallback_resolver)
+
+    # Build the union of resolvers referenced anywhere - apache groups
+    # plus dev1 / prod1 plus (if enabled) the fallback. The default
+    # tls_mode + dns_provider supplies the (tls_mode, dns_provider) tuple
+    # for the dev1 / prod1 resolver names; the apache groups carry their
+    # own. Fallback shares whatever resolver it pinned to.
+    all_resolvers: dict[str, tuple[str, str | None]] = dict(apache_resolvers)
+    default_pair = (
+        default_tls_mode,
+        default_dns_provider if default_tls_mode == "dns-01-wildcard" else None,
+    )
+    for name in (dev1_resolver, prod1_resolver):
+        if name not in all_resolvers:
+            all_resolvers[name] = default_pair
+
+    apache_routers_replacement = apache_routers_block or "    # (no apache routers — apache.domains was empty)"
+    rendered = (
         template.replace("dev1.example.com", dev1_host)
         .replace("prod1.example.com", prod1_host)
         .replace("http://192.168.1.50:8080", dev1_url)
         .replace("http://192.168.1.51:8080", prod1_url)
-        .replace('rule: "HostRegexp(`^.+$`)"', f"rule: '{apache_rule}'")
+        .replace("__DEV1_RESOLVER__", dev1_resolver)
+        .replace("__PROD1_RESOLVER__", prod1_resolver)
         .replace("http://127.0.0.1:8080", apache_url)
+        .replace("    # __APACHE_ROUTERS__", apache_routers_replacement)
         .replace("    # __APACHE_FALLBACK_ROUTER__", fb_router)
         .replace("  # __APACHE_FALLBACK_MIDDLEWARE__", fb_mw)
     )
+    return rendered, all_resolvers
 
 
 def ssh_args(identity: str | None, port: int | None) -> list[str]:
@@ -558,19 +1033,6 @@ def ssh_args(identity: str | None, port: int | None) -> list[str]:
         out += ["-i", to_msys_path(identity)]
     if port:
         out += ["-p", str(port)]
-    return out
-
-
-def scp_args(identity: str | None, port: int | None) -> list[str]:
-    """Build the optional [-i KEY] [-P PORT] argv tail for scp (note: -P, capital).
-
-    Same identity-path conversion as ``ssh_args``.
-    """
-    out: list[str] = []
-    if identity:
-        out += ["-i", to_msys_path(identity)]
-    if port:
-        out += ["-P", str(port)]
     return out
 
 
@@ -649,7 +1111,7 @@ def run_streaming_ssh(cmd: list[str], script: str) -> int:
             assert proc.stdin is not None
             proc.stdin.write(script.encode("utf-8"))
             proc.stdin.close()
-        except (OSError):  # BrokenPipeError
+        except OSError:  # BrokenPipeError
             pass
 
     feeder = threading.Thread(target=feed, daemon=True)
@@ -733,9 +1195,7 @@ def ssh_supports_multiplex(ssh_bin: str) -> bool:
     return "for_windows" not in banner
 
 
-def can_connect_without_password(
-    ssh_bin: str, ssh_target: str, identity: str | None, port: int | None
-) -> bool:
+def can_connect_without_password(ssh_bin: str, ssh_target: str, identity: str | None, port: int | None) -> bool:
     """Probe whether SSH key / agent auth works (no password required).
 
     Uses ``BatchMode=yes`` so ssh refuses to prompt - if it returns 0 the
@@ -825,7 +1285,11 @@ def verify_ssh_password(
     test_cmd = [sshpass_bin, "-f", to_msys_path(pwd_file), ssh_bin, *sshopts, ssh_target, "true"]
     try:
         proc = subprocess.run(
-            test_cmd, capture_output=True, text=True, check=False, timeout=60,
+            test_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
         )
     except subprocess.TimeoutExpired:
         try:
@@ -879,9 +1343,7 @@ def make_master_socket_path(ssh_target: str, port: int | None) -> str:
     return str(ssh_dir / f"lan-edge.{safe_target}{port_part}.{suffix}")
 
 
-def open_ssh_master(
-    ssh_bin: str, ssh_target: str, identity: str | None, port: int | None, socket_path: str
-) -> bool:
+def open_ssh_master(ssh_bin: str, ssh_target: str, identity: str | None, port: int | None, socket_path: str) -> bool:
     """Open an SSH multiplex master connection to ``ssh_target``.
 
     Uses ``-M -f -N`` so the master backgrounds itself after authentication
@@ -1128,9 +1590,9 @@ echo '== done'
         port_holders: dict[int, str] = {}
         for line in proc.stdout.splitlines():
             if line.startswith("PORT_80="):
-                port_holders[80] = line[len("PORT_80="):]
+                port_holders[80] = line[len("PORT_80=") :]
             elif line.startswith("PORT_443="):
-                port_holders[443] = line[len("PORT_443="):]
+                port_holders[443] = line[len("PORT_443=") :]
         for p in (80, 443):
             if p in port_holders:
                 print(f"    :{p:<3} -> {port_holders[p]}", file=sys.stderr)
@@ -1157,7 +1619,7 @@ echo '== done'
     self_state = ""
     for line in out.splitlines():
         if line.startswith("SELF_TRAEFIK_STATE="):
-            self_state = line[len("SELF_TRAEFIK_STATE="):].strip()
+            self_state = line[len("SELF_TRAEFIK_STATE=") :].strip()
             break
     if self_state:
         print(f"  Existing traefik container: {self_state}")
@@ -1175,9 +1637,9 @@ echo '== done'
     self_ports = []
     for line in out.splitlines():
         if line.startswith("PORT_80_SELF="):
-            self_ports.append(("80", line[len("PORT_80_SELF="):].strip()))
+            self_ports.append(("80", line[len("PORT_80_SELF=") :].strip()))
         elif line.startswith("PORT_443_SELF="):
-            self_ports.append(("443", line[len("PORT_443_SELF="):].strip()))
+            self_ports.append(("443", line[len("PORT_443_SELF=") :].strip()))
 
     if "PORT_CHECK_SKIPPED=" in out:
         print("  Ports :80 / :443: not checked (ss command missing).")
@@ -1190,7 +1652,11 @@ echo '== done'
     else:
         sudo_note = ""
         if "SUDO_TRIED=1" in out:
-            sudo_note = " (sudo authoritative)" if "SUDO_OK=1" in out else " (sudo unavailable; would need NOPASSWD for full detection)"
+            sudo_note = (
+                " (sudo authoritative)"
+                if "SUDO_OK=1" in out
+                else " (sudo unavailable; would need NOPASSWD for full detection)"
+            )
         print(f"  Ports :80 / :443: free.{sudo_note}")
 
     if "KVM_OK" in out:
@@ -1307,8 +1773,7 @@ def post_launch_check(
     want_sudo = "1" if use_sudo else "0"
 
     script = (
-        POST_LAUNCH_SCRIPT
-        .replace("__PASSWORD_DECL__", password_decl)
+        POST_LAUNCH_SCRIPT.replace("__PASSWORD_DECL__", password_decl)
         .replace("__WANT_SUDO__", want_sudo)
         .replace("__REMOTE_DIR__", remote_dir)
     )
@@ -1393,16 +1858,14 @@ def build_unified_deploy_script(
 
     # ---- existing-deployment self-detection ----
     add('echo "=== detect existing deployment ==="')
-    add('HAS_DIR=0')
+    add("HAS_DIR=0")
     add('SELF_TRAEFIK_ID=""')
     add('SELF_TRAEFIK_STATE=""')
     add('if eval cd "$REMOTE_DIR" 2>/dev/null; then')
-    add('    HAS_DIR=1')
-    add('    SELF_TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)')
+    add("    HAS_DIR=1")
+    add("    SELF_TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)")
     add('    if [ -n "$SELF_TRAEFIK_ID" ]; then')
-    add(
-        '        SELF_TRAEFIK_STATE=$(docker inspect --format=\'{{.State.Status}}\' "$SELF_TRAEFIK_ID" 2>/dev/null)'
-    )
+    add("        SELF_TRAEFIK_STATE=$(docker inspect --format='{{.State.Status}}' \"$SELF_TRAEFIK_ID\" 2>/dev/null)")
     add("    fi")
     add("fi")
     add('echo "  HAS_DIR=$HAS_DIR  SELF_TRAEFIK_STATE=${SELF_TRAEFIK_STATE:-<none>}"')
@@ -1410,9 +1873,12 @@ def build_unified_deploy_script(
 
     # ---- pre-flight: docker, kvm, ports ----
     add('echo "=== pre-flight: docker / compose / kvm ==="')
-    add("command -v docker >/dev/null 2>&1 || { echo \"  FAIL: docker not installed\"; exit 10; }")
+    add('command -v docker >/dev/null 2>&1 || { echo "  FAIL: docker not installed"; exit 10; }')
     add('docker compose version >/dev/null 2>&1 || { echo "  FAIL: docker compose plugin missing"; exit 11; }')
-    add('docker info >/dev/null 2>&1 || { echo "  FAIL: docker daemon socket not accessible (user not in docker group?)"; exit 12; }')
+    add(
+        'docker info >/dev/null 2>&1 || '
+        '{ echo "  FAIL: docker daemon socket not accessible (user not in docker group?)"; exit 12; }'
+    )
     add('echo "  docker + compose OK"')
     add("if [ -e /dev/kvm ]; then")
     add('    echo "  KVM: /dev/kvm present"')
@@ -1423,20 +1889,22 @@ def build_unified_deploy_script(
 
     add('echo "=== pre-flight: ports :80 / :443 ==="')
     add("if command -v ss >/dev/null 2>&1; then")
-    add('    SUDO_OK=0')
+    add("    SUDO_OK=0")
     add('    if [ "$WANT_SUDO" = "1" ] && sudo_priv true >/dev/null 2>&1; then')
     add("        SUDO_OK=1")
     add("    fi")
-    add('    port_busy=0')
+    add("    port_busy=0")
     add("    for p in 80 443; do")
     add('        if ss -tln "sport = :$p" 2>/dev/null | tail -n +2 | grep -q LISTEN; then')
     add('            if [ "$SUDO_OK" = "1" ]; then')
     add(
-        '                proc=$(sudo_priv ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 | sed -n \'s/.*users:(("\\([^"]*\\)".*/\\1/p\' | head -1)'
+        '                proc=$(sudo_priv ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2'
+        ' | sed -n \'s/.*users:(("\\([^"]*\\)".*/\\1/p\' | head -1)'
     )
     add("            else")
     add(
-        '                proc=$(ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 | sed -n \'s/.*users:(("\\([^"]*\\)".*/\\1/p\' | head -1)'
+        '                proc=$(ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2'
+        ' | sed -n \'s/.*users:(("\\([^"]*\\)".*/\\1/p\' | head -1)'
     )
     add("            fi")
     add('            if [ -z "$proc" ]; then')
@@ -1448,7 +1916,7 @@ def build_unified_deploy_script(
     add("                done")
     add("            fi")
     add('            [ -z "$proc" ] && proc="unknown"')
-    add('            is_self=0')
+    add("            is_self=0")
     add('            case "$proc" in')
     add("                docker-proxy*|traefik*)")
     add('                    [ -n "$SELF_TRAEFIK_ID" ] && is_self=1')
@@ -1505,55 +1973,44 @@ def build_unified_deploy_script(
         up = "docker compose up -d --remove-orphans"
         if do_recreate:
             up += " --force-recreate"
-        add(f"{up} || {{ echo \"  FAIL: docker compose up returned non-zero\"; exit 40; }}")
+        add(f'{up} || {{ echo "  FAIL: docker compose up returned non-zero"; exit 40; }}')
         add("")
 
     # ---- post-launch ----
     if not no_up:
         add('echo "=== post-launch: container status ==="')
-        add('TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)')
+        add("TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)")
         add('if [ -z "$TRAEFIK_ID" ]; then')
         add('    echo "  FAIL: traefik service not found after up -d"')
         add("    docker compose ps -a")
         add("    exit 31")
         add("fi")
-        add(
-            'NAME=$(docker inspect --format=\'{{.Name}}\' "$TRAEFIK_ID" | sed \'s|^/||\')'
-        )
-        add('STATUS=$(docker inspect --format=\'{{.State.Status}}\' "$TRAEFIK_ID")')
+        add("NAME=$(docker inspect --format='{{.Name}}' \"$TRAEFIK_ID\" | sed 's|^/||')")
+        add("STATUS=$(docker inspect --format='{{.State.Status}}' \"$TRAEFIK_ID\")")
         add('echo "  $NAME: $STATUS"')
         add('echo "  ports: $(docker port "$TRAEFIK_ID" | paste -s -d, -)"')
         add("")
 
         add('echo "=== post-launch: host listeners ==="')
-        add('SUDO_OK=0')
+        add("SUDO_OK=0")
         add('if [ "$WANT_SUDO" = "1" ] && sudo_priv true >/dev/null 2>&1; then SUDO_OK=1; fi')
         add('if [ "$SUDO_OK" = "1" ]; then')
-        add(
-            "    sudo_priv ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null"
-            ' | sed \'s/^/  /\''
-        )
+        add("    sudo_priv ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | sed 's/^/  /'")
         add("else")
-        add(
-            "    ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null"
-            ' | sed \'s/^/  /\''
-        )
+        add("    ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null | sed 's/^/  /'")
         add("fi")
         add("")
 
         add('echo "=== post-launch: HTTP probes from edge host ==="')
         add('for url in "http://localhost/" "https://localhost/"; do')
-        add(
-            "    code=$(curl -sk -o /dev/null -w '%{http_code} (%{time_total}s)'"
-            ' --max-time 5 "$url" 2>&1)'
-        )
+        add("    code=$(curl -sk -o /dev/null -w '%{http_code} (%{time_total}s)' --max-time 5 \"$url\" 2>&1)")
         add('    echo "  $url -> ${code:-FAIL}"')
         add("done")
         add("")
 
         add('echo "=== post-launch: traefik log highlights ==="')
         add(
-            "docker logs --tail=200 \"$TRAEFIK_ID\" 2>&1"
+            'docker logs --tail=200 "$TRAEFIK_ID" 2>&1'
             " | grep -iE 'error|warn|cert|entrypoint|listening|panic|fatal|denied|failed|bind'"
             " | tail -25 | sed 's/^/  /' || true"
         )
@@ -1566,105 +2023,6 @@ def build_unified_deploy_script(
 
     add('echo "=== DEPLOY COMPLETE ==="')
     return "\n".join(lines) + "\n"
-
-
-def push_with_rsync(
-    rsync_bin: str,
-    ssh_prefix: list[str],
-    ssh_bin: str,
-    ssh_extra_opts: list[str],
-    identity: str | None,
-    port: int | None,
-    staging: Path,
-    ssh_target: str,
-    remote_dir: str,
-) -> None:
-    """Push the staging directory contents to the remote with rsync.
-
-    The ``-e <ssh-cmd>`` argument tells rsync which ssh transport to use;
-    we pass ``ssh_prefix`` (e.g. ``sshpass -f <pwd-file>``), ``ssh_bin``
-    plus DEFAULT_SSH_OPTS, the multiplex options if available (with
-    ``-O proxy`` for clean stdio pass-through through the master), and
-    any ``-i`` / ``-p`` flags.
-
-    ``--mkpath`` creates missing remote parent directories in one round
-    trip, replacing the explicit ``ssh ... mkdir -p`` step that would
-    otherwise be needed with scp.
-    """
-    ssh_e_parts = [*ssh_prefix, ssh_bin, *DEFAULT_SSH_OPTS, *ssh_extra_opts, *ssh_args(identity, port)]
-    ssh_e = shlex.join(ssh_e_parts)
-
-    # Convert local path to MSYS form on Windows so rsync doesn't see the
-    # drive letter as a host:path separator. See to_msys_path() docstring.
-    src = to_msys_path(str(staging).rstrip("/\\")) + "/"
-    dst = f"{ssh_target}:{remote_dir}/"
-
-    run(
-        [
-            rsync_bin,
-            "-az",
-            "--mkpath",
-            "--info=progress2",
-            "-e",
-            ssh_e,
-            src,
-            dst,
-        ]
-    )
-
-
-def push_with_scp(
-    ssh_prefix: list[str],
-    tools: SshTools,
-    sshopts: list[str],
-    scpopts: list[str],
-    staging: Path,
-    ssh_target: str,
-    remote_dir: str,
-    *,
-    reuse: bool,
-) -> None:
-    """Push the staging files with scp (per-file).
-
-    Used when rsync is unavailable or disabled. Issues an explicit
-    ``mkdir -p`` for the remote ``dynamic/`` directory because scp doesn't
-    create parent dirs. ``remote_dir`` is intentionally NOT shell-quoted
-    so the remote bash expands ``~`` - quoting would tell bash to enter a
-    *literal* ``~/...`` directory.
-    """
-    run([*ssh_prefix, tools.ssh, *sshopts, ssh_target, f"mkdir -p {remote_dir}/dynamic"])
-
-    # Convert local file paths to MSYS form on Windows so scp doesn't see
-    # the drive letter as a host:path separator. See to_msys_path() doc.
-    run(
-        [
-            *ssh_prefix,
-            tools.scp,
-            *scpopts,
-            to_msys_path(str(staging / "docker-compose.yml")),
-            to_msys_path(str(staging / "README.md")),
-            f"{ssh_target}:{remote_dir}/",
-        ]
-    )
-    if not reuse:
-        run(
-            [
-                *ssh_prefix,
-                tools.scp,
-                *scpopts,
-                to_msys_path(str(staging / ".env")),
-                f"{ssh_target}:{remote_dir}/",
-            ]
-        )
-        run(
-            [
-                *ssh_prefix,
-                tools.scp,
-                *scpopts,
-                to_msys_path(str(staging / "dynamic" / "routes.yml")),
-                f"{ssh_target}:{remote_dir}/dynamic/",
-            ]
-        )
 
 
 def main() -> int:
@@ -1693,11 +2051,6 @@ def main() -> int:
         help="force SSH multiplexing even on platforms where it is auto-disabled (Windows native OpenSSH)",
     )
     parser.add_argument(
-        "--no-rsync",
-        action="store_true",
-        help="don't use rsync for the file push; fall back to per-file scp even if rsync is on PATH",
-    )
-    parser.add_argument(
         "--no-sudo",
         action="store_true",
         help="don't try sudo on the remote (less detail in port-conflict diagnostics). "
@@ -1712,20 +2065,42 @@ def main() -> int:
         "an already-running container is in a stuck / restarting / exited state - "
         "plain 'up -d' would leave it alone.",
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to a deploy config file (.toml / .json / .yaml) that supplies "
+        "interview answers non-interactively. Errors if the path doesn't exist. "
+        "If omitted, auto-detects config.{yaml,yml,toml,json} next to deploy.py. "
+        "Schema documented in the README 'TLS / Let's Encrypt' section. Any "
+        "field missing from the config still falls back to the interactive prompt.",
+    )
     args = parser.parse_args()
 
     print(f"\nDeploying lan-edge -> {args.ssh_target}:{args.remote_dir}\n")
 
+    # Config resolution: explicit --config wins (and errors on missing); else
+    # auto-detect config.{yaml,yml,toml,json} next to this script. The names
+    # are .gitignored, so a present file means "use me" — picking it up
+    # silently would be too magical, so we print a banner.
+    config: dict = {}
+    config_path: Path | None = args.config
+    if config_path is None:
+        for name in ("config.yaml", "config.yml", "config.toml", "config.json"):
+            candidate = HERE / name
+            if candidate.exists():
+                config_path = candidate
+                print(f"  Auto-detected config: {candidate} (override with --config or delete to disable)")
+                break
+    if config_path is not None:
+        config = load_config(config_path) or {}
+        if args.config is not None:
+            print(f"  Loaded config: {config_path}")
+        print()
+
     tools = find_tools()
     print("  Discovered toolchain:")
     print(f"    ssh:     {tools.ssh}")
-    print(f"    scp:     {tools.scp}")
-    if args.no_rsync:
-        print("    rsync:   (disabled by --no-rsync; using scp)")
-    elif tools.rsync:
-        print(f"    rsync:   {tools.rsync}")
-    else:
-        print("    rsync:   (not found; using scp)")
     print(f"    sshpass: {tools.sshpass or '(not found)'}")
     print()
 
@@ -1813,16 +2188,16 @@ def main() -> int:
         direct_mux_opts = ["-o", f"ControlPath={to_msys_path(mux_socket)}"]
 
     sshopts = DEFAULT_SSH_OPTS + direct_mux_opts + ssh_args(args.identity, args.port)
-    scpopts = DEFAULT_SSH_OPTS + direct_mux_opts + scp_args(args.identity, args.port)
-
-    # Rsync transport reuses the master via `-O proxy` when multiplexing
-    # is active (works on Windows for the file push, unlike direct exec).
-    rsync_extra: list[str] = []
-    if mux_socket:
-        rsync_extra = ["-o", f"ControlPath={to_msys_path(mux_socket)}", "-O", "proxy"]
 
     try:
-        return _deploy(args, tools, ssh_prefix, sshopts, scpopts, rsync_extra, sudo_password=sudo_password)
+        return _deploy(
+            args,
+            tools,
+            ssh_prefix,
+            sshopts,
+            sudo_password=sudo_password,
+            config=config,
+        )
     finally:
         if mux_socket is not None:
             close_ssh_master(tools.ssh, args.ssh_target, mux_socket)
@@ -1842,10 +2217,9 @@ def _deploy(
     tools: SshTools,
     ssh_prefix: list[str],
     sshopts: list[str],
-    scpopts: list[str],
-    rsync_extra: list[str],
     *,
     sudo_password: str | None,
+    config: dict,
 ) -> int:
     """Run the deploy flow: interview locally, then one ssh session does it all.
 
@@ -1859,11 +2233,37 @@ def _deploy(
     """
     env_text: str | None = None
     routes_text: str | None = None
+    # all_resolvers is populated by render_routes() in the non-reuse path;
+    # the --reuse path uses reuse_resolvers locally and never reads this.
+    # Pre-initialise so type checkers don't flag the unconditional read
+    # path with --reuse-vs-not branching.
+    all_resolvers: dict[str, tuple[str, str | None]] = {}
 
     if args.reuse:
         print("--reuse: skipping interview; remote .env and routes.yml will be preserved.")
     else:
-        print("\nInterview (press Enter to accept defaults shown in brackets):\n")
+        # Each value below is taken from --config first (if present), with
+        # the interactive prompt only firing for fields the config didn't
+        # cover. Config schema:
+        #
+        #   acme.email                     -> Let's Encrypt contact email
+        #   dev1.host / dev1.url           -> dev1 router target
+        #   prod1.host / prod1.url         -> prod1 router target
+        #   apache.url                     -> apache backend URL
+        #   apache.default_domain          -> rewrite-Host fallback domain ("" = none)
+        #   apache.domains                 -> list; each entry may be:
+        #                                       "example.com"  (shorthand → main + www. SAN)
+        #                                       {main: "x.com", sans: ["a.x.com"]}
+        #                                     "-" or empty list -> wide-open catch-all
+        #
+        # Anything missing falls through to the prompt below; mix and
+        # match freely (e.g. config supplies all the routing, you still
+        # get prompted for ACME email).
+        if not config:
+            print("\nInterview (press Enter to accept defaults shown in brackets):\n")
+        else:
+            print("\nInterview (using --config; prompts appear only for missing values):\n")
+
         default_email = get_git_email()
         default_dev1_url = f"http://{get_local_ip()}:8080"
 
@@ -1874,75 +2274,190 @@ def _deploy(
         ssh_domain = extract_ssh_target_domain(args.ssh_target)
         default_dev1_host = f"dev1.{ssh_domain}" if ssh_domain else None
 
-        acme_email = prompt("Let's Encrypt contact email", default_email)
-        dev1_host = prompt("dev1 public hostname (e.g. dev1.example.com)", default_dev1_host)
-        dev1_url = resolve_url_host(normalize_url(prompt("dev1 LAN target URL", default_dev1_url)))
-        prod1_host = prompt("prod1 public hostname (e.g. prod1.example.com)", derive_prod1_host(dev1_host))
-        prod1_url = resolve_url_host(normalize_url(prompt("prod1 LAN target URL", "http://192.168.1.51:8080")))
-
-        # Apache catch-all narrowing. Default scope = the base domain
-        # extracted from dev1_host (so dev1.iva2k.com -> iva2k.com), which
-        # the rule covers along with every subdomain. User can supply a
-        # comma-separated list to add more domains, or blank to fall back
-        # to the wide-open `^.+$` regex (matches anything).
-        apache_default = extract_base_domain(dev1_host) or ""
-        apache_input = prompt(
-            "apache catch-all domains (comma-separated; covers bare + all subdomains; "
-            "'-' = any host)",
-            apache_default or None,
-            blank = "-"
+        acme_email = config_get(config, "acme.email") or prompt("Let's Encrypt contact email", default_email)
+        dev1_host = config_get(config, "dev1.host") or prompt(
+            "dev1 public hostname (e.g. dev1.example.com)", default_dev1_host
         )
-        apache_domains = [d.strip() for d in apache_input.split(",") if d.strip()] if apache_input else []
-        apache_rule = derive_catchall_rule(apache_domains)
-        apache_url = resolve_url_host(normalize_url(prompt("apache backend URL", "http://127.0.0.1:8080")))
-
-        # Optional fallback for hosts without DNS (IP probes, bot Host
-        # headers, etc.). Blank -> no fallback router -> Traefik returns 404
-        # for these. Configured -> fallback rewrites Host to the named
-        # default domain and forwards to Apache, mirroring Apache's
-        # default-vhost behaviour from before Traefik.
-        fb_hint = f" (e.g. {apache_domains[0]})" if apache_domains else ""
-        apache_default_domain = optional_prompt(
-            f"Default domain for hosts without DNS{fb_hint} (blank = 404 these requests)"
+        dev1_url = resolve_url_host(
+            normalize_url(config_get(config, "dev1.url") or prompt("dev1 LAN target URL", default_dev1_url))
+        )
+        prod1_host = config_get(config, "prod1.host") or prompt(
+            "prod1 public hostname (e.g. prod1.example.com)", derive_prod1_host(dev1_host)
+        )
+        prod1_url = resolve_url_host(
+            normalize_url(config_get(config, "prod1.url") or prompt("prod1 LAN target URL", "http://192.168.1.51:8080"))
         )
 
-        env_text = render_env(acme_email)
+        # TLS mode: http-01 (per-host certs, default) or dns-01-wildcard
+        # (DNS challenge for wildcard certs). The interview captures one
+        # global default; per-domain overrides come from config.yaml only
+        # (apache.domains[].tls_mode / dns_provider). For dns-01-wildcard
+        # the user must also supply a dns_provider name (cloudflare,
+        # route53, ...) and put the provider's API credentials in .env
+        # on the remote; docker-compose.yml's env_file: .env passes them
+        # to lego.
+        cfg_tls_mode = config_get(config, "acme.tls_mode") or config_get(config, "tls_mode")
+        if cfg_tls_mode:
+            tls_mode = str(cfg_tls_mode).strip().lower()
+        else:
+            tls_mode = (
+                prompt(
+                    "TLS mode (http-01 = per-host certs / dns-01-wildcard = wildcard certs)",
+                    "http-01",
+                )
+                .strip()
+                .lower()
+            )
+        if tls_mode not in ("http-01", "dns-01-wildcard"):
+            raise SystemExit(f"Unsupported tls_mode '{tls_mode}'. Use http-01 or dns-01-wildcard.")
+        dns_provider: str | None = None
+        if tls_mode == "dns-01-wildcard":
+            cfg_dns = config_get(config, "acme.dns_provider") or config_get(config, "dns_provider")
+            dns_provider = (
+                str(cfg_dns).strip()
+                if cfg_dns
+                else prompt(
+                    "DNS provider for ACME DNS-01 (e.g. cloudflare, route53, digitalocean, desec, hetzner)"
+                ).strip()
+            )
+
+        # Apache catch-all + cert provisioning. The config form supports
+        # full per-domain SANs and per-domain (tls_mode, dns_provider)
+        # overrides; the interview produces bare strings (which inherit
+        # the global tls_mode / dns_provider above).
+        cfg_apache_domains = config_get(config, "apache.domains")
+        if cfg_apache_domains is not None:
+            apache_domains_struct = normalize_apache_domains_config(cfg_apache_domains)
+        else:
+            apache_default = extract_base_domain(dev1_host) or ""
+            apache_input = prompt(
+                "apache catch-all domains (comma-separated; covers bare + all subdomains; '-' = any host)",
+                apache_default or None,
+                blank="-",
+            )
+            bare = [d.strip() for d in apache_input.split(",") if d.strip()] if apache_input else []
+            apache_domains_struct = [
+                {"main": d, "sans": [f"www.{d}"], "tls_mode": None, "dns_provider": None} for d in bare
+            ]
+
+        apache_url = resolve_url_host(
+            normalize_url(config_get(config, "apache.url") or prompt("apache backend URL", "http://127.0.0.1:8080"))
+        )
+
+        # Fallback for hosts without DNS. Config can supply "" explicitly
+        # to mean "no fallback", or a string to mean that default domain.
+        cfg_default_domain = config_get(config, "apache.default_domain")
+        if cfg_default_domain is not None:
+            apache_default_domain = cfg_default_domain or None
+        else:
+            sample = apache_domains_struct[0]["main"] if apache_domains_struct else None
+            fb_hint = f" (e.g. {sample})" if sample else ""
+            apache_default_domain = optional_prompt(
+                f"Default domain for hosts without DNS{fb_hint} (blank = 404 these requests)"
+            )
+
+        # Resolve dev1 / prod1 cert resolvers from the global default.
+        # Per-target overrides aren't supported via the interview; they
+        # would require dev1.tls_mode / dev1.dns_provider / prod1.tls_mode
+        # / prod1.dns_provider in config.yaml. Add those here when needed.
+        dev1_resolver = resolver_name(tls_mode, dns_provider)
+        prod1_resolver = resolver_name(tls_mode, dns_provider)
+
+        # Pull DNS provider secrets (Cloudflare token, Namecheap key,
+        # ZoneEdit auth token, ...) from a local lan-edge/.env if it
+        # exists. Anything defined locally takes precedence over the
+        # rendered ACME_EMAIL/TRAEFIK_DASHBOARD_AUTH defaults.
+        local_env_path = HERE / ".env"
+        env_text = render_env(acme_email, local_env_path=local_env_path)
+        if local_env_path.exists():
+            print(f"  Merging local {local_env_path.name} into pushed .env (gitignored, OK to hold secrets)")
         routes_template = (HERE / "dynamic" / "routes.yml").read_text(encoding="utf-8")
-        routes_text = render_routes(
+        routes_text, all_resolvers = render_routes(
             routes_template,
-            dev1_host,
-            dev1_url,
-            prod1_host,
-            prod1_url,
-            apache_rule,
-            apache_url,
-            apache_default_domain,
+            dev1_host=dev1_host,
+            dev1_url=dev1_url,
+            dev1_resolver=dev1_resolver,
+            prod1_host=prod1_host,
+            prod1_url=prod1_url,
+            prod1_resolver=prod1_resolver,
+            apache_url=apache_url,
+            apache_default_domain=apache_default_domain,
+            apache_domains_struct=apache_domains_struct,
+            default_tls_mode=tls_mode,
+            default_dns_provider=dns_provider,
         )
 
         print("\nRendered .env:")
         for line in env_text.splitlines():
             print(f"  {line}")
         print("\nRouter / service summary:")
-        print(f"  dev1            {dev1_host}  ->  {dev1_url}")
-        print(f"  prod1           {prod1_host}  ->  {prod1_url}")
-        if apache_domains:
-            print(f"  apache          {', '.join(apache_domains)} (+subdomains)  ->  {apache_url}")
+        print(f"  dev1            {dev1_host}  ->  {dev1_url}    [resolver: {dev1_resolver}]")
+        print(f"  prod1           {prod1_host}  ->  {prod1_url}    [resolver: {prod1_resolver}]")
+        if apache_domains_struct:
+            for d in apache_domains_struct:
+                tm, dp = effective_tls_for_entry(d, tls_mode, dns_provider)
+                rname = resolver_name(tm, dp)
+                provider_suffix = f" via {dp}" if tm == "dns-01-wildcard" else ""
+                print(
+                    f"  apache          {d['main']} (+subdomains)  ->  {apache_url}"
+                    f"    [resolver: {rname}{provider_suffix}]"
+                )
+                if d.get("sans"):
+                    print(f"                    cert SANs: {', '.join(d['sans'])}")
         else:
-            print(f"  apache          ANY HOST (catch-all)  ->  {apache_url}")
+            print(f"  apache          ANY HOST (catch-all, no auto-provisioned certs)  ->  {apache_url}")
         if apache_default_domain:
             print(f"  apache-default  unmatched hosts  ->  rewrite Host: {apache_default_domain}  ->  {apache_url}")
         else:
             print("  apache-default  unmatched hosts  ->  Traefik 404 (no fallback)")
+        print(f"\n  Cert resolvers in docker-compose.yml: {', '.join(all_resolvers.keys())}")
+        if any(tm == "dns-01-wildcard" for tm, _ in all_resolvers.values()):
+            print("  (DNS-01 resolvers need each provider's env vars in .env on the remote)")
 
-        if not confirm(f"Push to {args.ssh_target}:{args.remote_dir} ?"):
+        if config:
+            # Skip the confirmation prompt when --config supplied — non-
+            # interactive runs (CI, scripted re-deploys) shouldn't block
+            # on a y/N. The summary above is still printed for the log.
+            print(f"\nProceeding with --config (non-interactive); pushing to {args.ssh_target}:{args.remote_dir}.")
+        elif not confirm(f"Push to {args.ssh_target}:{args.remote_dir} ?"):
             print("Aborted.")
             return 1
 
     # Assemble the file payload in memory. No staging dir / no rsync /
     # no scp - the unified bash script base64-decodes each file directly
     # into place on the remote, all inside the single ssh session.
+    #
+    # docker-compose.yml is rendered through render_compose() so the ACME
+    # challenge marker becomes one resolver block per distinct
+    # (tls_mode, dns_provider) tuple referenced by any router. With
+    # --reuse we reconstruct the resolver set from the on-disk config
+    # alone (the interview is skipped, so per-domain overrides come
+    # straight from config.apache.domains[].tls_mode/dns_provider).
+    if args.reuse:
+        reuse_tls_mode = str(
+            config_get(config, "acme.tls_mode") or config_get(config, "tls_mode") or "http-01"
+        ).strip().lower()
+        reuse_dns_provider_raw = config_get(config, "acme.dns_provider") or config_get(config, "dns_provider")
+        reuse_dns_provider = str(reuse_dns_provider_raw).strip() if reuse_dns_provider_raw else None
+        # Walk apache.domains to capture per-entry overrides; dev1/prod1
+        # fall back to the global default. Empty config = single default
+        # resolver.
+        specs: list[tuple[str, str | None]] = [(reuse_tls_mode, reuse_dns_provider)]
+        for entry in normalize_apache_domains_config(config_get(config, "apache.domains")):
+            specs.append(effective_tls_for_entry(entry, reuse_tls_mode, reuse_dns_provider))
+        reuse_resolvers = collect_resolvers(specs)
+        compose_text = render_compose(
+            (HERE / "docker-compose.yml").read_text(encoding="utf-8"),
+            resolvers=reuse_resolvers,
+        )
+    else:
+        compose_text = render_compose(
+            (HERE / "docker-compose.yml").read_text(encoding="utf-8"),
+            resolvers=all_resolvers,
+        )
+
     files: list[tuple[str, bytes]] = [
-        ("docker-compose.yml", (HERE / "docker-compose.yml").read_bytes()),
+        ("docker-compose.yml", compose_text.encode("utf-8")),
         ("README.md", (HERE / "README.md").read_bytes()),
     ]
     if not args.reuse:
@@ -1951,6 +2466,17 @@ def _deploy(
             (".env", env_text.encode("utf-8")),
             ("dynamic/routes.yml", routes_text.encode("utf-8")),
         ]
+    else:
+        # --reuse skips the interview, but if the user keeps secrets in
+        # the local lan-edge/.env we still want to push it so updates to
+        # DNS provider tokens etc. land on the remote without manual scp.
+        # No interview = no rendered ACME_EMAIL header, so push the local
+        # file verbatim. If there's no local .env we leave the remote
+        # alone (current --reuse behavior).
+        reuse_local_env = HERE / ".env"
+        if reuse_local_env.exists():
+            print(f"  --reuse: pushing local {reuse_local_env.name} verbatim to refresh remote secrets")
+            files.append((".env", reuse_local_env.read_bytes()))
 
     script = build_unified_deploy_script(
         remote_dir=args.remote_dir,

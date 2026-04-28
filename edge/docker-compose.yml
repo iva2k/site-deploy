@@ -16,7 +16,7 @@
 
 services:
   traefik:
-    image: traefik:v3.1
+    image: traefik:v3.6
     restart: unless-stopped
 
     # Host networking: Traefik binds the host's :80 / :443 directly (no
@@ -52,11 +52,14 @@ services:
       - "--providers.file.directory=/etc/traefik/dynamic"
       - "--providers.file.watch=true"
 
-      # Let's Encrypt via HTTP-01 (works because the router forwards :80).
+      # ACME / Let's Encrypt cert resolver. The challenge block below is
+      # rendered by deploy.py based on the `tls_mode` in your config:
+      #   - http-01            (default)  HTTP challenge on :80, per-host certs
+      #   - dns-01-wildcard               DNS challenge via your DNS provider, wildcard certs
+      # See lan-edge/README.md "TLS / Let's Encrypt" for provider setup.
       - "--certificatesresolvers.le.acme.email=${ACME_EMAIL:?set ACME_EMAIL in .env}"
       - "--certificatesresolvers.le.acme.storage=/letsencrypt/acme.json"
-      - "--certificatesresolvers.le.acme.httpchallenge=true"
-      - "--certificatesresolvers.le.acme.httpchallenge.entrypoint=web"
+      # __ACME_CHALLENGE__
 
       # Access log to stdout (set to DEBUG for troubleshooting ACME).
       - "--log.level=INFO"
@@ -77,6 +80,14 @@ services:
     # basic-auth users string here (escape '$' as '$$' in compose).
     environment:
       TRAEFIK_DASHBOARD_AUTH: ${TRAEFIK_DASHBOARD_AUTH:-}
+
+    # Pass every variable from .env into the traefik container. Used by
+    # the DNS-01 challenge: lego (Traefik's ACME library) reads provider
+    # credentials from env vars - CLOUDFLARE_DNS_API_TOKEN, AWS_*,
+    # DESEC_TOKEN, etc. Drop them in .env and they're available here.
+    # Harmless when tls_mode=http-01 (vars just go unused).
+    env_file:
+      - .env
 
 volumes:
   traefik-letsencrypt:

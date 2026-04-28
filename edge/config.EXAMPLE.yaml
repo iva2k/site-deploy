@@ -1,0 +1,160 @@
+# Example deploy config for lan-edge/deploy.py.
+#
+# Copy to config.yaml (which is .gitignored) and edit. deploy.py auto-detects
+# config.{yaml,yml,toml,json} next to this file, so just dropping it here is
+# enough:
+#
+#     ./lan-edge/deploy.py user@edge-host
+#
+# Or pass the path explicitly (errors if the file is missing):
+#
+#     ./lan-edge/deploy.py user@edge-host --config /elsewhere/myconfig.yaml
+#
+# Any field absent here still falls back to the interactive prompt, so you
+# can use this file to lock down just the parts you want to keep stable
+# across redeploys (typical: dev1/prod1/apache routing) while letting the
+# script ask for everything else.
+#
+# YAML loading requires PyYAML on the local machine running deploy.py
+# (`pip install pyyaml`). If you'd rather stay stdlib-only, rename this
+# to config.toml and rewrite as TOML — schema is identical, just the
+# syntax changes. JSON also works (.json).
+#
+# When --config is supplied the deploy is non-interactive: the y/N
+# confirmation before pushing is skipped, so make sure the values below
+# are what you intend. Run with --no-up first to dry-run the file push
+# without bringing up the stack.
+# ---------------------------------------------------------------------
+
+# ACME / Let's Encrypt configuration.
+acme:
+  # Contact email for Let's Encrypt expiry warnings. Required.
+  email: you@example.com
+
+  # TLS provisioning mode. Two options:
+  #
+  # - http-01           (default) Per-host HTTP-01 challenge on :80.
+  #                     Each entry under apache.domains gets its own
+  #                     LE cert covering main + the listed sans. Fast,
+  #                     no DNS provider credentials needed, but :80
+  #                     must be reachable from the public internet,
+  #                     and you can't get wildcards (Let's Encrypt
+  #                     refuses wildcard names over HTTP-01).
+  #
+  # - dns-01-wildcard   DNS-01 challenge via lego's DNS plugin. Lets
+  #                     you provision wildcard certs (`*.example.com`),
+  #                     works even when :80 is firewalled. Requires
+  #                     the DNS provider's API credentials in .env on
+  #                     the remote (passed through to the traefik
+  #                     container via env_file: .env).
+  tls_mode: http-01
+
+  # Required when tls_mode == dns-01-wildcard. Lego provider name —
+  # see https://go-acme.github.io/lego/dns/ for the full list. Common
+  # choices: cloudflare, route53, digitalocean, desec, hetzner,
+  # namecheap, googlecloud, vultr, gandiv5, ovh.
+  #
+  # Each provider reads its credentials from specific env vars; e.g.
+  # cloudflare wants CLOUDFLARE_DNS_API_TOKEN, route53 wants
+  # AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_REGION. Drop
+  # them in lan-edge/.env on the remote (deploy.py only writes
+  # ACME_EMAIL there; you append the provider vars manually). Lego
+  # picks them up automatically via env_file: .env in the compose.
+  # dns_provider: cloudflare
+
+
+# dev1 named LAN target (typically a developer laptop or a service VM).
+# Public hostname is the one with a DNS A record pointing at the edge
+# host's public IP; URL is where Traefik forwards traffic from the LAN.
+dev1:
+  host: dev1.example.com
+  url: http://192.168.1.50:8080
+
+# prod1 named LAN target (typically a "production" service host on the LAN).
+prod1:
+  host: prod1.example.com
+  url: http://192.168.1.51:8080
+
+# Apache (or any HTTP backend) catch-all configuration.
+apache:
+  # Where Traefik forwards everything matched by the catch-all router.
+  # 127.0.0.1 = the edge host's loopback (Traefik runs network_mode:
+  # host so it sees the host's own loopback, not the container's).
+  url: http://127.0.0.1:8080
+
+  # Optional fallback router for hosts WITHOUT a DNS record pointing
+  # here (direct-IP probes, scanners with bogus Host headers, etc.).
+  # The fallback rewrites the request's Host header to this value
+  # before forwarding to Apache, so Apache's default vhost handles
+  # them as if they were that domain. Set to "" to disable (Traefik
+  # 404s anything that doesn't match a specific router or the
+  # narrowed catch-all).
+  default_domain: example.com
+
+  # Domains served by Apache. The catch-all router's rule is built as
+  # `HostRegexp(^(.+\.)?(domain1|domain2|...)$)`, so each entry's bare
+  # domain plus any subdomain depth gets routed to Apache.
+  #
+  # The same list also drives ACME cert provisioning: each entry
+  # produces ONE Let's Encrypt cert covering the bare domain plus the
+  # listed sans. Required for HostRegexp routers because Traefik
+  # doesn't auto-provision per-SNI for regex rules.
+  #
+  # Two shapes are accepted (mixable in the same list):
+  #
+  #   - "shorthand-domain.com"           # auto SAN: www.shorthand-domain.com
+  #
+  #   - main: full-control.com           # explicit per-domain SANs
+  #     sans:
+  #       - www.full-control.com
+  #       - mail.full-control.com
+  #       - blog.full-control.com
+  #
+  # In tls_mode: dns-01-wildcard, the wildcard `*.<main>` is
+  # auto-added to each entry's sans, so `main: foo.com` produces a
+  # cert covering foo.com + *.foo.com (use the shorthand form for
+  # the simplest setup).
+  #
+  # Per-domain TLS override (optional):
+  #
+  # Each {main, sans} entry may also carry its own tls_mode and (for
+  # DNS-01) dns_provider. This lets you mix providers in one deploy
+  # when domains live with different DNS hosts:
+  #
+  #   - main: cloudflare-hosted.com
+  #     tls_mode: dns-01-wildcard
+  #     dns_provider: cloudflare
+  #     sans: [www.cloudflare-hosted.com]
+  #
+  #   - main: namecheap-hosted.com
+  #     tls_mode: dns-01-wildcard
+  #     dns_provider: namecheap
+  #     sans: [www.namecheap-hosted.com]
+  #
+  #   - main: http-only.com              # no DNS API access at this provider
+  #     tls_mode: http-01
+  #     sans: [www.http-only.com]
+  #
+  # Entries without an override inherit acme.tls_mode / acme.dns_provider
+  # above. deploy.py emits one Traefik cert resolver per distinct
+  # (tls_mode, dns_provider) combo and splits the apache catch-all
+  # router by resolver group, so each domain's certs come from its
+  # own provider. Each DNS provider's API env vars (e.g. both
+  # CLOUDFLARE_DNS_API_TOKEN and NAMECHEAP_API_KEY) live side-by-side
+  # in lan-edge/.env on the remote - lego only uses the env vars for
+  # the resolver actually running.
+  #
+  # An empty list (or omitting this key entirely) gives a wide-open
+  # catch-all that matches anything but provisions no certs - use
+  # only if you're handling certs separately.
+  domains:
+    - example.com                  # cert: example.com + www.example.com
+    - main: otherdomain.com        # cert: otherdomain.com + listed sans
+      sans:
+        - www.otherdomain.com
+        - mail.otherdomain.com
+    # - main: namecheap-hosted.com  # per-domain override example
+    #   tls_mode: dns-01-wildcard
+    #   dns_provider: namecheap
+    #   sans:
+    #     - www.namecheap-hosted.com

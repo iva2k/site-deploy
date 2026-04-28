@@ -238,3 +238,497 @@ The dashboard router in `dynamic/routes.yml` is commented out. To enable:
   ```
 
   Then back it up with `docker run --rm -v <volume-name>:/data alpine tar czf - /data > acme-backup.tgz` to preserve issued certs across host moves.
+
+## TLS / Let's Encrypt
+
+Traefik provisions Let's Encrypt certificates automatically. Two modes:
+
+* **HTTP-01 (default)** — per-host certs, one ACME challenge per hostname, served on port 80. Fast to set up, no DNS provider credentials needed, but `:80` must be reachable from the public internet, and you can't get wildcard certs.
+* **DNS-01 wildcard** — DNS challenge via your DNS provider's API, gets a single wildcard cert (`*.example.com`) that covers every subdomain. Works even if `:80` is firewalled. Requires an API token from your DNS provider.
+
+`deploy.py` configures both — the `tls_mode` field in the config (or interview prompt) drives the rendering of `docker-compose.yml`'s ACME flags and `dynamic/routes.yml`'s `tls.domains` blocks.
+
+### How HTTP-01 works (the default)
+
+```text
+Browser  ─► https://example.com/                                     (TCP/443)
+Traefik  ?  /letsencrypt/acme.json knows about example.com cert?
+            yes ─► serve cached cert
+            no  ─► request new cert from Let's Encrypt:
+                     1. POST to LE: "I'm taking on example.com"
+                     2. LE: "prove it — serve token at
+                            http://example.com/.well-known/acme-challenge/<x>"
+                     3. Traefik intercepts that path on :80, serves the
+                        token (works *despite* the global :80→:443
+                        redirect — Traefik special-cases the ACME path)
+                     4. LE fetches the token over HTTP via your DNS A record
+                     5. LE issues the cert; Traefik caches it in acme.json
+            then ─► serve the freshly-issued cert
+```
+
+Each subdomain triggers its own ACME challenge on first hit and gets its own cert. With wildcard DNS (`*.example.com → public IP`) this happens transparently for any subdomain you visit.
+
+### How DNS-01 wildcard works
+
+```text
+Browser  ─► https://anything.example.com/                            (TCP/443)
+Traefik  ?  cached cert?
+            yes ─► serve it
+            no  ─► request new cert from Let's Encrypt:
+                     1. POST to LE: "I'm taking on *.example.com"
+                     2. LE: "prove it — create TXT record
+                            _acme-challenge.example.com = <token>"
+                     3. lego (Traefik's ACME library) calls your DNS
+                        provider's API to create the TXT record
+                     4. (delaybeforecheck=60s) wait for DNS to propagate
+                     5. LE queries the TXT record and validates
+                     6. lego deletes the TXT record
+                     7. LE issues the wildcard cert, cached in acme.json
+            then ─► serve the same cert for every *.example.com hostname
+```
+
+One cert per base domain covers every subdomain — much friendlier with rate limits, no per-host ACME calls, and works even when `:80` is unreachable.
+
+### Cert provisioning gotcha — `tls.domains` is required for `HostRegexp`
+
+Traefik's per-SNI cert auto-fetch only triggers for explicit `Host(...)` rules. The apache catch-all uses `HostRegexp(...)`, which is too generic for Traefik to know what to fetch certs for. **The router needs an explicitls.domains` block** listing each cert + SANs, or it'll just serve the default self-signed cert for everything.
+
+`deploy.py` handles this automatically — every entry in `apache.domains` (config) or the comma-separated interview answer becomes a `tls.domains` entry with the right SANs for the chosen `tls_mode`.
+
+### Verifying real LE certs
+
+```bash
+# What cert is being served right now?
+curl -kvI https://example.com/ 2>&1 | grep -iE 'subject|issuer|notAfter'
+# real LE prod:  issuer=CN=R3 ... O=Let's Encrypt
+# self-signed:   issuer=CN=TRAEFIK DEFAULT CERT
+# LE staging:    issuer=CN=(STAGING) Pretend Pear X1
+
+# Or with openssl (uses its own CA store, not Windows / SChannel):
+echo | openssl s_client -connect example.com:443 -servername example.com 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates
+
+# What certs has Traefik actually obtained?
+ssh user@host '
+  TID=$(docker compose -f ~/blondie-edge/docker-compose.yml ps -q traefik)
+  docker exec "$TID" cat /letsencrypt/acme.json | python3 -c "
+import json,sys; d=json.load(sys.stdin)
+for c in d.get(\"le\",{}).get(\"Certificates\") or []:
+    print(c[\"domain\"][\"main\"], \"+\", c[\"domain\"].get(\"sans\") or [])"
+'
+```
+
+### Switching to DNS-01 wildcard
+
+1. **Pick a supported DNS provider.** Lego's full list: <https://go-acme.github.io/lego/dns/>. Common ones: `cloudflare`, `route53`, `digitalocean`, `desec`, `hetzner`, `namecheap`, `googlecloud`, `vultr`, `gandiv5`, `ovh`. Each reads its credentials from specific env vars.
+
+2. **Get an API token from the provider.** It needs Edit / Update permissions on the DNS zone for your domain. Examples:
+
+   | Provider       | Required env vars                                                                | Token URL                                                |
+   | -------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------- |
+   | Cloudflare     | `CLOUDFLARE_DNS_API_TOKEN` (zone-scoped, "Edit DNS" permission)                  | <https://dash.cloudflare.com/profile/api-tokens>         |
+   | Route 53 (AWS) | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_HOSTED_ZONE_ID` | IAM → Users → Access keys                                |
+   | DigitalOcean   | `DO_AUTH_TOKEN`                                                                  | <https://cloud.digitalocean.com/account/api/tokens>      |
+   | deSEC          | `DESEC_TOKEN`                                                                    | <https://desec.io/tokens>                                |
+   | Hetzner DNS    | `HETZNER_API_KEY`                                                                | <https://dns.hetzner.com/settings/api-token>             |
+   | Namecheap      | `NAMECHEAP_API_USER`, `NAMECHEAP_API_KEY` (+ caller IP whitelisting)             | <https://ap.www.namecheap.com/settings/tools/apiaccess/> |
+   | ZoneEdit       | `ZONEEDIT_USER`, `ZONEEDIT_AUTH_TOKEN`                                           | ZoneEdit dashboard → DNS Settings → "Dynamic DNS" tab    |
+
+   **Minimum Traefik version: v3.5.1** (for ZoneEdit specifically; older providers in the table work everywhere). Traefik bundles lego at build time, and ZoneEdit was added in lego v4.25 — first pulled into Traefik at v3.5.1. Older images fail at startup with `unrecognized DNS provider: zoneedit`. The default `image: traefik:v3.6` in [`docker-compose.yml`](docker-compose.yml) is safely past this; bumping to a newer 3.x release is a no-op for config / acme.json.
+
+3. **Set `tls_mode: dns-01-wildcard`** plus `dns_provider:` in your config (or answer them at the interview). Re-run `deploy.py` — it'll render the right `dnschallenge` flags into `docker-compose.yml` and the `*.<domain>` SANs into `routes.yml`.
+
+4. **Add the provider env vars to `.env`.** Two equally good options:
+
+   **(a) Local file at `lan-edge/.env` (recommended).** `deploy.py` auto-merges `lan-edge/.env` into the rendered `.env` it pushes to the remote, so secrets you put there ride along with every deploy:
+
+   ```bash
+   cat >> lan-edge/.env <<'EOF'
+   CLOUDFLARE_DNS_API_TOKEN=your_token_here
+   EOF
+   chmod 600 lan-edge/.env
+   ./lan-edge/deploy.py user@edge-host    # auto-detects config.yaml, merges local .env
+   ```
+
+   `lan-edge/.env` is gitignored, so secrets stay on your machine. Anything you define there overrides the rendered `ACME_EMAIL` / `TRAEFIK_DASHBOARD_AUTH=` defaults; everything else (DNS provider tokens, anything custom) is appended to the remote `.env`. Works with `--reuse` too — that mode skips the interview but still pushes `lan-edge/.env` verbatim so you can rotate secrets without redoing routing.
+
+   **(b) Edit on the remote directly.** If you'd rather keep secrets only on the server:
+
+   ```bash
+   ssh user@edge-host
+   cd ~/blondie-edge
+   cat >> .env <<'EOF'
+   CLOUDFLARE_DNS_API_TOKEN=your_token_here
+   EOF
+   chmod 600 .env
+   docker compose up -d --force-recreate traefik
+   ```
+
+   `docker-compose.yml`'s `env_file: .env` directive passes every variable in `.env` through to the traefik container, where lego picks up the provider creds automatically.
+
+5. **Verify** with the `curl -kvI` command above. The first request after switching modes triggers an ACME challenge (DNS provisioning takes ~60–120s for DNS to propagate); subsequent requests use the cached wildcard cert instantly.
+
+### Provider walkthrough: Namecheap
+
+Namecheap's API is gated behind eligibility + IP whitelisting, which makes it the most setup-heavy of the common providers. If you can't satisfy the eligibility check below, fall back to HTTP-01 for the Namecheap-hosted domain (per-domain `tls_mode: http-01` override in `apache.domains[]` — the rest can still use a wildcard provider).
+
+1. **Confirm your account is API-eligible.** Namecheap requires one of:
+   * 20+ domains in your account, or
+   * $50+ in account balance, or
+   * $50+ spent in the last 2 years.
+
+   No path through the API works without this.
+
+2. **Enable API access.** Log into Namecheap → profile menu → **Tools** → **Namecheap API Access** (direct link: <https://ap.www.namecheap.com/settings/tools/apiaccess/>). Toggle **API Access** ON and accept the terms.
+
+3. **Copy your API key.** Same page, **API Key** field. This is `NAMECHEAP_API_KEY`. Your Namecheap username is `NAMECHEAP_API_USER`.
+
+4. **Whitelist your edge host's public IP.** Same page, **Whitelisted IPs** section → **Edit** → add the public IP your edge host presents to the internet (the same IP your DNS A records resolve to). Namecheap rejects API calls from any other IP with `Invalid request IP`. If your edge host's public IP is dynamic, you'll need to update this list every time it changes (or use a script that calls Namecheap's "Set IP" API endpoint).
+
+5. **Set deploy.py config.** In `lan-edge/config.yaml`:
+
+   ```yaml
+   acme:
+     tls_mode: dns-01-wildcard
+     dns_provider: namecheap
+   ```
+
+   Or per-domain (when only some domains are at Namecheap):
+
+   ```yaml
+   apache:
+     domains:
+       - main: example.com
+         tls_mode: dns-01-wildcard
+         dns_provider: namecheap
+         sans: [www.example.com]
+   ```
+
+6. **Set the env vars in `lan-edge/.env` (gets pushed automatically):**
+
+   ```bash
+   cat >> lan-edge/.env <<'EOF'
+   NAMECHEAP_API_USER=your_namecheap_username
+   NAMECHEAP_API_KEY=your_api_key_here
+   EOF
+   chmod 600 lan-edge/.env
+   ./lan-edge/deploy.py user@edge-host
+   # Watch the cert come in:
+   ssh user@edge-host 'cd ~/blondie-edge && docker compose logs -f traefik' | grep -i acme
+   ```
+
+**Common Namecheap failures.** `Invalid request IP` = whitelist mismatch (check the IP your traefik container is calling out from — usually the host's public IP, not the docker bridge). `API Key is invalid` = either typo or API access never got enabled. `No Privilege` = account doesn't satisfy the eligibility check.
+
+### Provider walkthrough: ZoneEdit
+
+ZoneEdit's DNS-01 uses the same Dynamic DNS auth token that drives their dyndns updates — there's no separate API token UI.
+
+1. **Log into ZoneEdit** at <https://cp.zoneedit.com/>.
+
+2. **Open your domain's settings.** Domain list → click your domain → **DNS Settings** tab.
+
+3. **Find the dynamic DNS auth token.** Look for **Dynamic DNS** → **DYN Authentication Token**. ZoneEdit shows the token here (regenerate if needed). This is `ZONEEDIT_AUTH_TOKEN`. Your ZoneEdit username is `ZONEEDIT_USER`.
+
+   The token is **per-account**, not per-domain — one token covers every zone in your account.
+
+4. **Set deploy.py config.** In `lan-edge/config.yaml`:
+
+   ```yaml
+   acme:
+     tls_mode: dns-01-wildcard
+     dns_provider: zoneedit
+   ```
+
+   Or per-domain (mixing with other providers):
+
+   ```yaml
+   apache:
+     domains:
+       - main: example.com
+         tls_mode: dns-01-wildcard
+         dns_provider: zoneedit
+         sans: [www.example.com]
+   ```
+
+5. **Set the env vars in `lan-edge/.env` (gets pushed automatically):**
+
+   ```bash
+   cat >> lan-edge/.env <<'EOF'
+   ZONEEDIT_USER=your_zoneedit_username
+   ZONEEDIT_AUTH_TOKEN=your_auth_token
+   EOF
+   chmod 600 lan-edge/.env
+   ./lan-edge/deploy.py user@edge-host
+   # Watch the cert come in:
+   ssh user@edge-host 'cd ~/blondie-edge && docker compose logs -f traefik' | grep -i acme
+   ```
+
+**ZoneEdit gotcha.** Their TXT record propagation is sometimes slow (60s `delaybeforecheck` is on the edge). If you see `TXT record not found` failures, raise the resolver's `delaybeforecheck` to 120s or 180s by editing the rendered remote `docker-compose.yml`'s flag for that resolver, then `docker compose up -d --force-recreate traefik`.
+
+### Checking your Traefik version
+
+```bash
+docker compose exec traefik traefik version
+```
+
+Bumping is just an `image:` tag change in [`docker-compose.yml`](docker-compose.yml) — `acme.json` is in a named volume and survives the upgrade unchanged. If a DNS provider isn't recognized at startup (`unrecognized DNS provider: <name>`), the Traefik image is older than the lego release that added it; bump to a newer tag.
+
+### Debugging cert issues on the server
+
+When a domain serves the wrong cert (default self-signed), throws `ERR_CERT_AUTHORITY_INVALID`, or never moves off the staging cert, work through these checks in order. Each one rules out a different layer.
+
+#### 1. What cert is actually being served?
+
+```bash
+# From any machine that can reach the edge host's :443
+echo | openssl s_client -connect example.com:443 -servername example.com 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates
+
+# Issuer interpretation:
+#   CN=R10 / R11 ... O=Let's Encrypt              -> real LE prod cert (good)
+#   CN=(STAGING) Pretend Pear X1 ... O=...        -> LE staging (test cert; not browser-trusted)
+#   CN=TRAEFIK DEFAULT CERT                       -> Traefik's self-signed fallback (no LE cert exists)
+```
+
+If you see `TRAEFIK DEFAULT CERT`, Traefik never successfully provisioned a cert for that hostname — proceed to step 2. If you see a real LE cert but the browser still complains, your client's CA store is stale (run a working CA-cert update; on Windows MSYS2 use openssl rather than `curl --schannel`).
+
+#### 2. What did Traefik try, and what happened?
+
+```bash
+ssh user@edge-host
+cd ~/blondie-edge
+
+# Live tail filtered to ACME activity for one domain:
+docker compose logs -f traefik 2>&1 | grep -iE 'acme|example\.com|le-dns|le-http'
+
+# Last 200 ACME-relevant lines (good for "what happened earlier today"):
+docker compose logs --tail=200 traefik 2>&1 | grep -iE 'acme|certificate|challenge|le-' | less
+```
+
+Common log patterns and what they mean:
+
+| Log fragment                                             | Diagnosis                                                                |
+| -------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `Unable to obtain ACME certificate for domains`          | Challenge failed - real reason is on a nearby line. Don't stop here.     |
+| `Cannot retrieve the ACME challenge`                     | One of: bot scanner (ignore — see "Bot-noise"), DNS misconfig, token bad |
+| `acme: error: 403 ... unauthorized`                      | LE rejected the challenge. Token didn't reach LE's validators.           |
+| `time-out during recursive query / DNS lookup timed out` | TXT record propagation too slow. Raise `delaybeforecheck`.               |
+| `account does not exist`                                 | acme.json is corrupt or partial. Stop, back up, then delete that file.   |
+| `urn:ietf:params:acme:error:rateLimited`                 | LE production rate limit hit. Switch to staging until you fix it.        |
+
+#### 3. What does the resolver's acme.json actually contain?
+
+Each cert resolver stores its issued certs in `/letsencrypt/acme-<name>.json` inside the traefik container. With multi-resolver setups, inspect each separately to see which one provisioned what:
+
+```bash
+TID=$(docker compose ps -q traefik)
+
+# List all acme stores (one per resolver):
+docker exec "$TID" ls -la /letsencrypt/
+
+# Pretty-print every resolver's certs:
+docker exec "$TID" sh -c 'for f in /letsencrypt/acme-*.json; do
+  echo "=== $f ==="
+  python3 -c "
+import json,sys
+with open(sys.argv[1]) as fh: d=json.load(fh)
+for resolver,body in d.items():
+    print(f\"  resolver: {resolver}\")
+    print(f\"    account: {body.get(\\\"Account\\\",{}).get(\\\"Email\\\")}\")
+    for c in body.get(\"Certificates\") or []:
+        print(f\"    cert: {c[\\\"domain\\\"][\\\"main\\\"]} sans={c[\\\"domain\\\"].get(\\\"sans\\\") or []}\")
+" "$f"
+done'
+
+# Spot-check one resolver:
+docker exec "$TID" cat /letsencrypt/acme-le-dns-namecheap.json | head -40
+```
+
+A resolver's file with `"Certificates": null` (or missing the cert you expected) means provisioning never succeeded — the log from step 2 has the reason.
+
+#### 4. Did the DNS-01 challenge actually publish the TXT record?
+
+When a DNS-01 challenge fails ambiguously, watch the TXT record from outside the host. The record only exists for ~60s during the challenge:
+
+```bash
+# From your laptop (NOT the edge host, since you want to test public DNS):
+# Run during the challenge - re-trigger by restarting traefik or deleting that resolver's acme-<name>.json
+while true; do
+  dig +short TXT _acme-challenge.example.com @1.1.1.1
+  date
+  sleep 5
+done
+
+# Empty results during the whole challenge window = lego never wrote the record
+#   -> provider API call is failing silently, check creds + permissions in the logs
+# Records appear briefly, then LE still fails
+#   -> raise delaybeforecheck (slow secondaries), or LE was rate-limited
+# Record stays past challenge end (a minute or two)
+#   -> harmless; lego cleans up but doesn't block on it
+```
+
+#### 5. Force a single resolver to re-provision
+
+To make Traefik try again from scratch (without nuking everything):
+
+```bash
+ssh user@edge-host
+cd ~/blondie-edge
+
+# Pick ONE resolver to retry; leave the others' caches alone:
+docker compose stop traefik
+docker run --rm -v blondie-edge_traefik-letsencrypt:/data alpine \
+  rm -f /data/acme-le-dns-namecheap.json
+docker compose up -d traefik
+docker compose logs -f traefik 2>&1 | grep -iE 'acme|le-dns-namecheap'
+```
+
+Don't do this casually with the production LE caServer — it counts toward the 50-certs-per-week-per-domain rate limit. If you're iterating, switch to staging first (see "Backup / restore the cert store" below for the staging caServer flag).
+
+#### Namecheap-specific
+
+* **`Invalid request IP`** — your edge host's outbound public IP isn't whitelisted at <https://ap.www.namecheap.com/settings/tools/apiaccess/>. Find what IP traefik is calling out from:
+
+  ```bash
+  ssh user@edge-host 'docker compose -f ~/blondie-edge/docker-compose.yml exec traefik wget -qO- https://api.ipify.org'
+  # Add that IP to the Namecheap whitelist. If it differs from your DNS A-record IP, your host has split inbound/outbound IPs - whitelist the OUTBOUND one (what shows up here).
+  ```
+
+* **`API Key is invalid` / `No Privilege`** — re-check API access toggle is ON and the eligibility gate (20+ domains, $50 balance, or $50 in 2yr spend). The toggle silently flips OFF if eligibility lapses.
+
+* **Slow propagation only on Namecheap** — their public secondaries are slower than `1.1.1.1`. Raise `delaybeforecheck` to 120s for that resolver, or switch the per-domain override to a faster provider (Cloudflare's TXT publishing is near-instant).
+
+* **Validate the API works at all** — without leaving deploy.py, hit the namecheap.domains.getList endpoint by hand and look for `<ApiResponse Status="OK">`:
+
+  ```bash
+  curl -sS "https://api.namecheap.com/xml.response?ApiUser=USER&ApiKey=KEY&UserName=USER&Command=namecheap.domains.getList&ClientIp=YOUR_PUBLIC_IP" | head -20
+  ```
+
+#### ZoneEdit-specific
+
+* **`401 Unauthorized` / `403 Forbidden`** in the lego output — token is wrong or expired. Regenerate it in the dashboard (DNS Settings → Dynamic DNS → DYN Authentication Token). The token is per-account; one fresh token unblocks every zone in your account.
+
+* **TXT record never appears (`dig` returns empty during challenge)** — ZoneEdit DNS API has a multi-minute publishing delay on shared infra. Symptoms: lego logs `Cannot find TXT record` after the 60s `delaybeforecheck` window. Two fixes:
+
+  1. **Raise `delaybeforecheck` to 180s** — edit the rendered remote `docker-compose.yml` or temporarily add to `lan-edge/.env`:
+
+     ```bash
+     # On the host's lan-edge directory:
+     sed -i 's/delaybeforecheck=60/delaybeforecheck=180/' docker-compose.yml
+     docker compose up -d --force-recreate traefik
+     ```
+
+  2. **Verify the zone is actually administered by your account** — if a domain was transferred mid-flight or the zone is delegated to a sub-account, the auth token won't have write access despite the API call returning success. The dashboard's zone list is authoritative.
+
+* **Wrong zone matched** — ZoneEdit's lego provider walks up the FQDN looking for the closest registered zone. If you have both `example.com` and `sub.example.com` as separate zones, the TXT goes into whichever zone's apex matches first. Check ZoneEdit's zone list and consolidate or split as needed.
+
+#### `unrecognized DNS provider: <name>` at startup
+
+Lego (Traefik's ACME library) only knows the providers in <https://go-acme.github.io/lego/dns/>. Any other value of `dns_provider:` produces this error and the resolver fails to start. Common gotcha: ZoneEdit isn't on the list — see "ZoneEdit-hosted domains" above for the HTTP-01 fallback or DNS-migration paths.
+
+#### Stale `acme.json` from a pre-multi-resolver deploy
+
+If you upgraded to multi-resolver from an older deploy, you may see a `providerName=le.acme` line in the logs alongside the new `le-http.acme` / `le-dns-*.acme` lines. That's a leftover `/letsencrypt/acme.json` (the pre-rename single-resolver store). Harmless — no router references it — but you can clean up:
+
+```bash
+ssh user@edge-host
+docker exec $(docker compose -f ~/blondie-edge/docker-compose.yml ps -q traefik) \
+  rm -f /letsencrypt/acme.json
+docker compose -f ~/blondie-edge/docker-compose.yml up -d --force-recreate traefik
+```
+
+### Bot-noise expectation-setting
+
+Traefik's logs will contain entries like:
+
+```text
+ERR Cannot retrieve the ACME challenge for somerandom.com (token "index.php")
+ERR Cannot retrieve the ACME challenge for puppet-ca/v1/... (token "...")
+```
+
+These are **scanner traffic**, not your ACME flow. Bots probe for poorly-configured ACME endpoints with malformed tokens. Harmless noise — they don't burn your Let's Encrypt rate limit (failures are counted per *registered* domain, and these aren't yours). Filter them out of "real" ACME activity by grepping `example.com` (or your domain) specifically.
+
+### Backup / restore the cert store
+
+The `acme.json` file holds your registered ACME account, all issued certs, and their private keys. Lives in the named volume Docker prefixes with the compose project name:
+
+```bash
+ssh user@edge-host
+docker volume ls --format '{{.Name}}' | grep traefik-letsencrypt
+# usually: blondie-edge_traefik-letsencrypt
+
+# Backup:
+docker run --rm -v blondie-edge_traefik-letsencrypt:/data alpine \
+  tar czf - /data > acme-$(date +%F).tgz
+
+# Restore on a new host (after `docker compose up -d` once):
+docker compose down
+docker run --rm -i -v blondie-edge_traefik-letsencrypt:/data alpine \
+  tar xzf - -C / < acme-2026-04-26.tgz
+docker compose up -d
+```
+
+If you wipe `acme.json` (clean retry) all certs are re-provisioned on next access. With production Let's Encrypt this counts toward the rate limit (50 certs / registered domain / week), so don't do it casually — switch to LE staging first if you're iterating:
+
+```yaml
+# docker-compose.yml command flags, additional line:
+- "--certificatesresolvers.le.acme.caServer=https://acme-staging-v02.api.letsencrypt.org/directory"
+```
+
+Staging certs aren't trusted by browsers but you can iterate as much as you want without burning rate limits.
+
+### `--config` schema reference
+
+[`config.EXAMPLE.yaml`](config.EXAMPLE.yaml) documents every field with comments. Brief overview:
+
+```yaml
+acme:
+  email: you@example.com
+  tls_mode: http-01            # or dns-01-wildcard
+  dns_provider: cloudflare     # required iff tls_mode == dns-01-wildcard
+
+dev1:
+  host: dev1.example.com
+  url: http://192.168.1.50:8080
+
+prod1:
+  host: prod1.example.com
+  url: http://192.168.1.51:8080
+
+apache:
+  url: http://127.0.0.1:8080
+  default_domain: example.com  # rewrite-Host fallback for hosts w/o DNS; "" to disable
+  domains:
+    - example.com              # shorthand: cert covers main + www. SAN
+    - main: otherdomain.com    # full form: explicit per-domain SANs
+      sans:
+        - www.otherdomain.com
+        - mail.otherdomain.com
+    - main: cloudflare-hosted.com    # per-domain TLS override (optional)
+      tls_mode: dns-01-wildcard
+      dns_provider: cloudflare       # required when this entry uses dns-01-wildcard
+      sans:
+        - www.cloudflare-hosted.com
+```
+
+Run with the config (or just drop it next to deploy.py and it'll auto-load):
+
+```bash
+./lan-edge/deploy.py user@edge-host --config lan-edge/config.yaml
+```
+
+### Mixing TLS modes / DNS providers per domain
+
+Each `apache.domains[]` entry can override `tls_mode` and `dns_provider` independently of the global `acme.tls_mode` / `acme.dns_provider`. Useful when domains live with different DNS hosts (one on Cloudflare, another on Namecheap) or when a domain's registrar has no DNS API and you have to fall back to HTTP-01 just for that one.
+
+deploy.py:
+
+* emits one Traefik cert resolver per distinct `(tls_mode, dns_provider)` combo (e.g. `le-http`, `le-dns-cloudflare`, `le-dns-namecheap`)
+* splits the apache catch-all router into one router per resolver group, each with its own narrowed `HostRegexp` matching only that group's domains
+* names the resolvers' on-disk acme stores `acme-<resolver>.json` so per-provider caches don't collide
+
+Add each provider's API env vars to `lan-edge/.env` on the remote (Cloudflare's `CLOUDFLARE_DNS_API_TOKEN` and Namecheap's `NAMECHEAP_API_KEY` peacefully coexist — lego only uses each provider's vars when the matching resolver runs).
+
+Any field absent from the config still falls back to the interactive prompt. With `--config` the y/N "Push to ..." confirmation is skipped (good for CI / scripted re-deploys); the rendered files are still printed for the log.
+
+Format auto-detected from the file extension: `.toml` (stdlib `tomllib`, Python 3.11+, no extra deps), `.json` (stdlib), `.yaml` / `.yml` (requires `pip install pyyaml`).

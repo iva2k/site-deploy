@@ -8,13 +8,12 @@
 #     127.0.0.1:8080 directly. Comment out the apache block (or change
 #     its service URL) if you don't have a host-side HTTP backend.
 #
-# Each subdomain matched by a specific router gets its own Let's
-# Encrypt certificate via the `le` resolver in docker-compose.yml. The
-# apache catch-all does the same per-host: every new subdomain triggers
-# one ACME HTTP-01 challenge on first hit, then the cert is cached. A
-# wildcard *.example.com A record makes that work for arbitrary
-# subdomains without per-host DNS entries — the only requirement is
-# that the host you visit resolves to this edge host's public IP.
+# Cert provisioning is per-router: each router's `tls.certResolver`
+# names one of the resolvers defined in docker-compose.yml. Different
+# domains can use different resolvers (HTTP-01 for one, DNS-01 via
+# Cloudflare for another, DNS-01 via Namecheap for a third) - deploy.py
+# emits one resolver per distinct (tls_mode, dns_provider) combo and
+# splits the apache router by resolver group.
 #
 # DNS prerequisites:
 #   - A record dev1.example.com  -> public IP of your router
@@ -40,7 +39,7 @@ http:
         - websecure
       service: dev1
       tls:
-        certResolver: le
+        certResolver: __DEV1_RESOLVER__
 
     # ---------- prod1: dev desktop ----------
     prod1:
@@ -49,39 +48,9 @@ http:
         - websecure
       service: prod1
       tls:
-        certResolver: le
+        certResolver: __PROD1_RESOLVER__
 
-    # ---------- apache: catch-all → host-side Apache (or any HTTP backend) ----------
-    # Anything that didn't match a more specific router falls here. Forwards
-    # to the host's :8080 with the original Host header preserved, so
-    # Apache's vhosts dispatch as they did before Traefik. Comment this
-    # block out (or change the service URL) if you don't have a host-side
-    # HTTP backend.
-    #
-    # priority: 1 is belt-and-braces — Traefik v3 already gives explicit
-    # Host(`…`) rules a higher implicit priority than HostRegexp, so
-    # dev1 / prod1 still win for their hostnames.
-    apache:
-      rule: "HostRegexp(`^.+$`)"
-      priority: 1
-      entryPoints:
-        - websecure
-      service: apache
-      tls:
-        certResolver: le
-        # Per-host HTTP-01 certs (the default with the current
-        # docker-compose.yml). Each new subdomain triggers one ACME
-        # challenge on first hit, then the cert is cached. Works because
-        # the wildcard A record resolves every subdomain to this host's
-        # public IP.
-        #
-        # For a single wildcard cert (one cert covers *.example.com,
-        # avoids per-subdomain ACME calls and Let's Encrypt rate limits),
-        # switch the resolver to dnschallenge in docker-compose.yml with
-        # your DNS provider's API token, then uncomment:
-        # domains:
-        #   - main: "example.com"
-        #     sans: ["*.example.com"]
+    # __APACHE_ROUTERS__
 
     # __APACHE_FALLBACK_ROUTER__
 
