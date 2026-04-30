@@ -1098,43 +1098,43 @@ def run_streaming_ssh(cmd: list[str], script: str) -> int:
     Returns the bash session's exit code. KeyboardInterrupt during
     streaming terminates the child cleanly and re-raises.
     """
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         bufsize=0,
-    )
+    ) as proc:
 
-    def feed() -> None:
+        def feed() -> None:
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(script.encode("utf-8"))
+                proc.stdin.close()
+            except OSError:  # BrokenPipeError
+                pass
+
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
+
+        assert proc.stdout is not None
         try:
-            assert proc.stdin is not None
-            proc.stdin.write(script.encode("utf-8"))
-            proc.stdin.close()
-        except OSError:  # BrokenPipeError
-            pass
+            while True:
+                line_bytes = proc.stdout.readline()
+                if not line_bytes:
+                    break
+                sys.stdout.write(line_bytes.decode("utf-8", errors="replace"))
+                sys.stdout.flush()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise
 
-    feeder = threading.Thread(target=feed, daemon=True)
-    feeder.start()
-
-    assert proc.stdout is not None
-    try:
-        while True:
-            line_bytes = proc.stdout.readline()
-            if not line_bytes:
-                break
-            sys.stdout.write(line_bytes.decode("utf-8", errors="replace"))
-            sys.stdout.flush()
-    except KeyboardInterrupt:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        raise
-
-    feeder.join(timeout=2)
-    return proc.wait()
+        feeder.join(timeout=2)
+        return proc.wait()
 
 
 def run_ssh_with_backoff(
