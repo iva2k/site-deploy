@@ -17,7 +17,7 @@
 #
 # YAML loading requires PyYAML on the local machine running deploy.py
 # (`pip install pyyaml`). If you'd rather stay stdlib-only, rename this
-# to config.toml and rewrite as TOML — schema is identical, just the
+# to config.toml and rewrite as TOML - schema is identical, just the
 # syntax changes. JSON also works (.json).
 #
 # When --config is supplied the deploy is non-interactive: the y/N
@@ -49,7 +49,7 @@ acme:
   #                     container via env_file: .env).
   tls_mode: http-01
 
-  # Required when tls_mode == dns-01-wildcard. Lego provider name —
+  # Required when tls_mode == dns-01-wildcard. Lego provider name -
   # see https://go-acme.github.io/lego/dns/ for the full list. Common
   # choices: cloudflare, route53, digitalocean, desec, hetzner,
   # namecheap, googlecloud, vultr, gandiv5, ovh.

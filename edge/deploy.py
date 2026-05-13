@@ -195,7 +195,7 @@ class SshTools:
 
     ``sshpass`` may be None. ``ssh`` is chosen from PATH (or near
     ``rsync`` on Windows where MSYS2 / Cygwin / Git-Bash bundle their
-    own ssh next to rsync — taking ssh from there avoids the broken
+    own ssh next to rsync - taking ssh from there avoids the broken
     Windows-native OpenSSH). ``sshpass`` is searched the same way;
     when present and password auth is needed, every ssh invocation is
     prefixed with ``sshpass -f <pwd_file>`` so the user is prompted
@@ -237,9 +237,9 @@ def load_config(path: Path) -> dict:
 
     Format chosen by file extension:
 
-    * ``.toml``  — stdlib ``tomllib`` (Python 3.11+).
-    * ``.json``  — stdlib ``json``.
-    * ``.yaml`` / ``.yml`` — requires PyYAML (``pip install pyyaml``); raises
+    * ``.toml``  - stdlib ``tomllib`` (Python 3.11+).
+    * ``.json``  - stdlib ``json``.
+    * ``.yaml`` / ``.yml`` - requires PyYAML (``pip install pyyaml``); raises
       ``SystemExit`` with an actionable error if it's missing, since the
       project as a whole is otherwise stdlib-only.
 
@@ -299,7 +299,7 @@ def config_get(config: dict, path: str, default: Any = None) -> Any:
     """Look up a nested value in a config dict by dotted path.
 
     ``config_get(cfg, "apache.url")`` returns ``cfg["apache"]["url"]`` if both
-    keys exist, else ``default``. Empty strings count as "absent" too — the
+    keys exist, else ``default``. Empty strings count as "absent" too - the
     interview should still prompt for a blank field rather than treat it as
     "no this is intentionally empty". Use ``"-"`` in the config (or in
     interactive input) to mean "deliberately blank" where that semantically
@@ -790,10 +790,10 @@ def build_acme_challenge_block(resolvers: dict[str, tuple[str, str | None]]) -> 
 
     Two challenge types:
 
-    * ``http-01`` — HTTP-01 challenge on port 80. Per-host certs.
+    * ``http-01`` - HTTP-01 challenge on port 80. Per-host certs.
       Requires :80 reachable; no DNS credentials needed.
 
-    * ``dns-01-wildcard`` — DNS-01 challenge via lego's DNS plugin.
+    * ``dns-01-wildcard`` - DNS-01 challenge via lego's DNS plugin.
       Wildcard certs, works behind firewalled :80. Requires the
       provider's API credentials in env vars (drop them in ``.env``;
       they pass through via ``env_file``).
@@ -846,7 +846,7 @@ def prompt(label: str, default: str | None = None, blank: str | None = None) -> 
     impossible to express "deliberately blank" by pressing Enter while a
     default is shown. To override a default with empty string, the caller
     can pass a ``blank=`` sentinel string the user can type to mean
-    "really, blank" — typically ``"-"`` for prompts where empty input
+    "really, blank" - typically ``"-"`` for prompts where empty input
     has its own semantics (e.g. apache catch-all "match any host"). The
     sentinel is per-call so the label can mention it: passing
     ``blank="-"`` lets the prompt say ``'-' = match any host``.
@@ -1005,7 +1005,7 @@ def render_routes(
         if name not in all_resolvers:
             all_resolvers[name] = default_pair
 
-    apache_routers_replacement = apache_routers_block or "    # (no apache routers — apache.domains was empty)"
+    apache_routers_replacement = apache_routers_block or "    # (no apache routers - apache.domains was empty)"
     rendered = (
         template.replace("dev1.example.com", dev1_host)
         .replace("prod1.example.com", prod1_host)
@@ -1278,7 +1278,7 @@ def verify_ssh_password(
         return None
 
     pwd_file = write_password_file(password)
-    # sshpass is the cmd[0] exec — keep its path in native form for
+    # sshpass is the cmd[0] exec - keep its path in native form for
     # subprocess CreateProcess. The -f arg gets MSYS-converted because
     # MSYS sshpass parses it as a file path. ssh_bin similarly stays
     # native; sshpass execs it via the MSYS layer which accepts either.
@@ -1831,7 +1831,7 @@ def build_unified_deploy_script(
 
     All in one bash session = one ssh authentication for the whole
     deploy. ``files`` is a list of ``(remote_relpath, content_bytes)``
-    pairs — content is base64-encoded and decoded on the remote.
+    pairs - content is base64-encoded and decoded on the remote.
     """
     lines: list[str] = []
     add = lines.append
@@ -2081,7 +2081,7 @@ def main() -> int:
 
     # Config resolution: explicit --config wins (and errors on missing); else
     # auto-detect config.{yaml,yml,toml,json} next to this script. The names
-    # are .gitignored, so a present file means "use me" — picking it up
+    # are .gitignored, so a present file means "use me" - picking it up
     # silently would be too magical, so we print a banner.
     config: dict = {}
     config_path: Path | None = args.config
@@ -2228,7 +2228,7 @@ def _deploy(
     ONE ``ssh user@host bash -s`` invocation. That's a single auth attempt
     no matter how many remote commands the deploy actually runs, which keeps
     fail2ban / sshguard happy on aggressive servers. The optional log tail
-    at the end is a separate ssh (since it's interactive) — adds at most
+    at the end is a separate ssh (since it's interactive) - adds at most
     one more auth.
     """
     env_text: str | None = None
@@ -2415,7 +2415,7 @@ def _deploy(
             print("  (DNS-01 resolvers need each provider's env vars in .env on the remote)")
 
         if config:
-            # Skip the confirmation prompt when --config supplied — non-
+            # Skip the confirmation prompt when --config supplied - non-
             # interactive runs (CI, scripted re-deploys) shouldn't block
             # on a y/N. The summary above is still printed for the log.
             print(f"\nProceeding with --config (non-interactive); pushing to {args.ssh_target}:{args.remote_dir}.")

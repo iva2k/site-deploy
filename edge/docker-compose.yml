@@ -1,4 +1,4 @@
-# LAN edge router — Traefik on the home / office server.
+# LAN edge router - Traefik on the home / office server.
 #
 # Standalone reverse-proxy + auto-Let's-Encrypt stack. Runs on the LAN-facing
 # host whose router NATs :80 and :443 to it, and routes named subdomains to
@@ -23,7 +23,7 @@ services:
     # Docker port-mapping NAT) and reaches host services through the
     # host's own loopback. This is what lets the apache catch-all in
     # dynamic/routes.yml use `http://127.0.0.1:8080` even though Apache
-    # is bound loopback-only — from inside this container, 127.0.0.1
+    # is bound loopback-only - from inside this container, 127.0.0.1
     # *is* the host. No extra_hosts gymnastics, no Apache rebinding.
     #
     # Side effects:
@@ -47,7 +47,7 @@ services:
       - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
       - "--entrypoints.websecure.address=:443"
 
-      # File provider for dynamic routes (no Docker provider — targets are
+      # File provider for dynamic routes (no Docker provider - targets are
       # remote LAN hosts, not containers on this machine).
       - "--providers.file.directory=/etc/traefik/dynamic"
       - "--providers.file.watch=true"
@@ -65,7 +65,7 @@ services:
       - "--log.level=INFO"
       - "--accesslog=true"
 
-    # Informational only with network_mode: host — Docker ignores this
+    # Informational only with network_mode: host - Docker ignores this
     # block. Listed for clarity about what the container binds on the
     # host. Remove or uncomment depending on your preference.
     # ports:
