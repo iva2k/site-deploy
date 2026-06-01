@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# lan-edge/deploy.py
 """Deploy the LAN edge Traefik stack to a remote server over SSH.
 
 Interviews the operator for site-specific values (ACME email, public
