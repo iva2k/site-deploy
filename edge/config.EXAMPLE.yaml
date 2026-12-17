@@ -28,7 +28,8 @@
 
 # ACME / Let's Encrypt configuration.
 acme:
-  # Contact email for Let's Encrypt expiry warnings. Required.
+  # Contact email for the Let's Encrypt account. Required. Let's Encrypt
+  # sends no expiry warnings; see "Renewal and expiry monitoring" in README.md.
   email: you@example.com
 
   # TLS provisioning mode. Two options:
@@ -60,6 +61,10 @@ acme:
   # them in lan-edge/.env on the remote (deploy.py only writes
   # ACME_EMAIL there; you append the provider vars manually). Lego
   # picks them up automatically via env_file: .env in the compose.
+  #
+  # If the zone has a wildcard CNAME (*.example.com CNAME example.com),
+  # also set LEGO_DISABLE_CNAME_SUPPORT=true in that .env. See "Switching
+  # to DNS-01 wildcard" in README.md.
   # dns_provider: cloudflare
 
 

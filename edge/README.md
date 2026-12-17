@@ -22,6 +22,8 @@ Each LAN target listens on plain HTTP at `:8080`. Traefik terminates TLS at the 
 * **DNS**: an A record per subdomain pointing at the router's public IP. Either:
   * `dev1.example.com` → `<public IP>`, `prod1.example.com` → `<public IP>` (per-host A records), or
   * `*.example.com` → `<public IP>` (wildcard, easier when you add more subdomains).
+
+  Every hostname that gets its cert over HTTP-01 must resolve to this IP, including each `apache.domains` entry and its `www.` SAN. List a parked or forwarded domain only after its DNS points here; until then its challenge fails each time Traefik starts.
 * **LAN target IPs**: pin the laptop and desktop to stable LAN addresses (DHCP reservation, static IP, or mDNS hostname like `laptop.local`).
 * **Docker** on the edge host.
 
@@ -29,7 +31,7 @@ Each LAN target listens on plain HTTP at `:8080`. Traefik terminates TLS at the 
 
 ### Option A - Remote deploy via [`deploy.py`](deploy.py) (recommended)
 
-Run the helper from your workstation; it interviews you for the site-specific values, renders a patched copy of these files into a temp directory, and pushes them to the edge host over SSH:
+Run the helper from your workstation; it interviews you for the site-specific values, renders a patched copy of these files in memory, and pushes them to the edge host over SSH:
 
 ```bash
 python lan-edge/deploy.py user@edge-host
@@ -42,32 +44,24 @@ Useful flags:
 | Flag                     | Purpose                                                                       |
 | :----------------------- | :---------------------------------------------------------------------------- |
 | `--remote-dir <path>`    | Install location on the server (default `~/blondie-edge`).                    |
-| `-i <key>` / `-p <port>` | SSH identity / port overrides (forwarded to ssh + scp).                       |
+| `-i <key>` / `-p <port>` | SSH identity / port overrides (forwarded to ssh).                             |
 | `--reuse`                | Skip interview; keep remote `.env` and `routes.yml`. Pushes compose + README. |
 | `--no-up`                | Push files only; don't run `docker compose up -d`.                            |
 | `--no-logs`              | Bring up the stack but don't tail Traefik logs.                               |
-| `--no-multiplex`         | Disable SSH connection multiplexing (one auth prompt per ssh/scp command).    |
+| `--no-multiplex`         | Disable SSH connection multiplexing (one auth prompt per ssh command).        |
 | `--force-multiplex`      | Force multiplexing even when auto-disabled (Windows native OpenSSH).          |
-| `--no-rsync`             | Don't use rsync for the file push; fall back to per-file scp.                 |
 
 ### Tooling discovery
 
-On startup the script locates `rsync`, `ssh`, `scp` and prints what it picked, using discovery heuristics:
+On startup the script locates `ssh` and the optional `sshpass`, and prints what it picked. On Windows, MSYS2 / Cygwin / Git-Bash each ship an `ssh` that works with this script, while the Windows-native OpenSSH is often first on PATH and breaks it. To pick the right one, the script looks for `rsync` on PATH, which those toolchains install next to their own `ssh`, and prefers the tools in that directory. When `rsync` is absent, it uses the first `ssh` and `sshpass` on PATH.
 
-1. Look for `rsync` on PATH.
-2. If found, take `ssh` and `scp` from the **same directory** as rsync - this matters on Windows because MSYS2 / Cygwin / Git-Bash all ship rsync alongside their own ssh, and "ssh next to rsync" reliably picks the toolchain-correct binary instead of whatever's first on PATH (often the broken Windows-native OpenSSH).
-3. If rsync isn't found, fall back to PATH lookup for `ssh` and `scp`.
-4. The same `ssh` is used for both the multiplex master and every other ssh / scp / rsync invocation - keeping `master` and `transport` ssh in sync avoids incompatibility problems.
+### File transfer
 
-### File transfer: rsync (default) vs. scp
-
-When rsync is found and `--no-rsync` isn't passed, the script pushes the whole staging directory in **one** rsync invocation (`-az --mkpath --info=progress2`) - faster, single round trip, automatic remote directory creation, progress bar. With multiplexing active it injects `-O proxy` into the ssh transport (`-e "<ssh> ... -O proxy"`), the [Win32-OpenSSH multiplex workaround](https://github.com/PowerShell/Win32-OpenSSH/issues/405) - harmless on Linux / macOS.
-
-When rsync isn't available (or `--no-rsync` is set), the script falls back to per-file `scp` plus an explicit `ssh ... mkdir -p` for the remote `dynamic/` directory.
+The script sends the files inside the same SSH session that runs the pre-flight checks and `docker compose up -d`: each file is base64-encoded into the remote script and decoded in place. The whole deploy takes one authentication, plus one for the optional log tail.
 
 ### SSH connection multiplexing
 
-The script opens one SSH master connection (via OpenSSH `ControlMaster`) and every subsequent `ssh` / `scp` / `rsync` invocation reuses it through a control socket in a temp dir. With password or 2FA auth this means **one** prompt for the whole deploy instead of one per command. The master is closed (`ssh -O exit`) when the script finishes; if it crashes, `ControlPersist=600` reaps the socket after 10 minutes.
+The script opens one SSH master connection (via OpenSSH `ControlMaster`) and every subsequent `ssh` invocation reuses it through a control socket in a temp dir. With password or 2FA auth this means **one** prompt for the whole deploy instead of one per command. The master is closed (`ssh -O exit`) when the script finishes; if it crashes, `ControlPersist=600` reaps the socket after 10 minutes.
 
 Multiplexing is **auto-disabled when the local ssh binary is Windows native OpenSSH** (banner `OpenSSH_for_Windows_*`, the `ssh.exe` shipped with Windows 10/11). That version fails subsequent commands with `getsockname failed: Not a socket`. The script detects it via `ssh -V` and falls back silently with a one-line note. Run from Git Bash / WSL / Cygwin (banner `OpenSSH_*` without the `_for_Windows` suffix) to keep multiplexing, or pass `--force-multiplex` if your specific build of Windows OpenSSH happens to handle it correctly.
 
@@ -85,13 +79,15 @@ The script asks for: Let's Encrypt email, `dev1` public hostname + LAN target UR
 
 Before pushing, the script checks that `docker` and `docker compose` are usable on the remote. If either is missing it prints distro-specific install instructions (Debian/Ubuntu, RHEL/Fedora, Arch, plus the universal `get.docker.com` one-liner) and aborts.
 
-Existing remote configs are backed up to `<file>.bak-YYYYmmdd-HHMMSS` before being overwritten - re-deploying never silently destroys hand edits.
+Every remote file a deploy overwrites, with or without `--reuse`, is backed up first to `<file>.bak-YYYYmmdd-HHMMSS` - re-deploying never silently destroys hand edits. If a backup fails, the deploy stops before it pushes anything.
 
 To re-deploy preserving the on-server `.env` and `routes.yml` (e.g. just to push an updated `docker-compose.yml` or restart the stack), use `--reuse`:
 
 ```bash
 python lan-edge/deploy.py user@edge-host --reuse
 ```
+
+`--reuse` renders the cert resolvers in `docker-compose.yml` from the local `config.yaml`, so run it from the checkout that holds the config of the last deploy. Without that file it renders only the HTTP-01 resolver, and every DNS-01 domain on the server stops renewing. A local `lan-edge/.env` replaces the remote one in this mode, so it must also set `ACME_EMAIL`.
 
 ### Option B - Manual setup on the edge host
 
@@ -283,7 +279,7 @@ Traefik  ?  cached cert?
                             _acme-challenge.example.com = <token>"
                      3. lego (Traefik's ACME library) calls your DNS
                         provider's API to create the TXT record
-                     4. (delaybeforecheck=60s) wait for DNS to propagate
+                     4. (delaybeforechecks=120s) wait for DNS to propagate
                      5. LE queries the TXT record and validates
                      6. lego deletes the TXT record
                      7. LE issues the wildcard cert, cached in acme.json
@@ -294,7 +290,7 @@ One cert per base domain covers every subdomain - much friendlier with rate limi
 
 ### Cert provisioning gotcha - `tls.domains` is required for `HostRegexp`
 
-Traefik's per-SNI cert auto-fetch only triggers for explicit `Host(...)` rules. The apache catch-all uses `HostRegexp(...)`, which is too generic for Traefik to know what to fetch certs for. **The router needs an explicitls.domains` block** listing each cert + SANs, or it'll just serve the default self-signed cert for everything.
+Traefik's per-SNI cert auto-fetch only triggers for explicit `Host(...)` rules. The apache catch-all uses `HostRegexp(...)`, which is too generic for Traefik to know what to fetch certs for. **The router needs an explicit `tls.domains` block** listing each cert + SANs, or it'll just serve the default self-signed cert for everything.
 
 `deploy.py` handles this automatically - every entry in `apache.domains` (config) or the comma-separated interview answer becomes a `tls.domains` entry with the right SANs for the chosen `tls_mode`.
 
@@ -320,6 +316,32 @@ for c in d.get(\"le\",{}).get(\"Certificates\") or []:
     print(c[\"domain\"][\"main\"], \"+\", c[\"domain\"].get(\"sans\") or [])"
 '
 ```
+
+### Renewal and expiry monitoring
+
+Traefik renews each cert once it is within 30 days of expiry, checking at startup and every 24 hours. When a renewal fails, Traefik logs `Error renewing ACME certificate` and keeps serving the old cert, even after it expires. Let's Encrypt [sends no expiry emails](https://letsencrypt.org/docs/expiration-emails/), so watch the dates yourself, with an uptime monitor that checks cert expiry or with this check on a schedule:
+
+```bash
+for h in example.com dev1.example.com prod1.example.com; do
+  if echo | openssl s_client -connect "$h:443" -servername "$h" 2>/dev/null \
+    | openssl x509 -noout -checkend $((21 * 86400)) >/dev/null 2>&1; then
+    echo "ok    $h"
+  else
+    echo "FAIL  $h expires within 21 days, or serves no cert"
+  fi
+done
+```
+
+To retry a failed renewal, find the cause with [Debugging cert issues on the server](#debugging-cert-issues-on-the-server), fix it, then recreate the container. Save the log first, because recreating the container discards it:
+
+```bash
+ssh user@edge-host
+cd ~/blondie-edge
+docker compose logs traefik > "traefik-$(date +%F).log" 2>&1
+docker compose up -d --force-recreate traefik
+```
+
+The stored certs survive, and Traefik renews only those that are due. Use `--force-recreate` rather than `docker compose restart`, which does not reload `.env`.
 
 ### Switching to DNS-01 wildcard
 
@@ -369,7 +391,21 @@ for c in d.get(\"le\",{}).get(\"Certificates\") or []:
 
    `docker-compose.yml`'s `env_file: .env` directive passes every variable in `.env` through to the traefik container, where lego picks up the provider creds automatically.
 
-5. **Verify** with the `curl -kvI` command above. The first request after switching modes triggers an ACME challenge (DNS provisioning takes ~60–120s for DNS to propagate); subsequent requests use the cached wildcard cert instantly.
+5. **Turn off CNAME following if the zone has a wildcard CNAME.** Lego follows a CNAME on `_acme-challenge.<domain>` and writes the TXT record at its target. A wildcard record such as `*.example.com CNAME example.com` also matches `_acme-challenge.example.com`, so lego writes to `example.com` and the challenge can fail. Check the zone:
+
+   ```bash
+   dig +short CNAME _acme-challenge.example.com
+   ```
+
+   If this prints a name, add the flag to the same `.env` as the provider credentials:
+
+   ```bash
+   LEGO_DISABLE_CNAME_SUPPORT=true
+   ```
+
+   A wildcard A record needs no flag. The flag applies to every DNS-01 domain in the deploy, so leave it out if you delegate `_acme-challenge` to another zone by CNAME on purpose.
+
+6. **Verify** with the `curl -kvI` command above. The first request after switching modes triggers an ACME challenge (DNS provisioning takes ~60–120s for DNS to propagate); subsequent requests use the cached wildcard cert instantly.
 
 ### Provider walkthrough: Namecheap
 
@@ -459,6 +495,7 @@ ZoneEdit's DNS-01 uses the same Dynamic DNS auth token that drives their dyndns 
    cat >> lan-edge/.env <<'EOF'
    ZONEEDIT_USER=your_zoneedit_username
    ZONEEDIT_AUTH_TOKEN=your_auth_token
+   LEGO_DISABLE_CNAME_SUPPORT=true
    EOF
    chmod 600 lan-edge/.env
    ./lan-edge/deploy.py user@edge-host
@@ -466,7 +503,9 @@ ZoneEdit's DNS-01 uses the same Dynamic DNS auth token that drives their dyndns 
    ssh user@edge-host 'cd ~/blondie-edge && docker compose logs -f traefik' | grep -i acme
    ```
 
-**ZoneEdit gotcha.** Their TXT record propagation is sometimes slow (60s `delaybeforecheck` is on the edge). If you see `TXT record not found` failures, raise the resolver's `delaybeforecheck` to 120s or 180s by editing the rendered remote `docker-compose.yml`'s flag for that resolver, then `docker compose up -d --force-recreate traefik`.
+   ZoneEdit accepts only TXT records named `_acme-challenge`, so `LEGO_DISABLE_CNAME_SUPPORT` is required when the zone has a wildcard CNAME. See step 5 of [Switching to DNS-01 wildcard](#switching-to-dns-01-wildcard).
+
+**ZoneEdit gotcha.** Their TXT record propagation is sometimes slow, even for the rendered 120s `delaybeforechecks`. If you see `TXT record not found` failures, raise it as described in [ZoneEdit-specific](#zoneedit-specific).
 
 ### Checking your Traefik version
 
@@ -514,8 +553,10 @@ Common log patterns and what they mean:
 | -------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `Unable to obtain ACME certificate for domains`          | Challenge failed - real reason is on a nearby line. Don't stop here.     |
 | `Cannot retrieve the ACME challenge`                     | One of: bot scanner (ignore - see "Bot-noise"), DNS misconfig, token bad |
-| `acme: error: 403 ... unauthorized`                      | LE rejected the challenge. Token didn't reach LE's validators.           |
-| `time-out during recursive query / DNS lookup timed out` | TXT record propagation too slow. Raise `delaybeforecheck`.               |
+| `acme: error: 403 ... unauthorized`                      | LE got no token from the IP in the error. Not your IP? Fix the A record. |
+| `704: Only _acme-challenge TXT records may be updated`   | ZoneEdit zone has a wildcard CNAME. Set `LEGO_DISABLE_CNAME_SUPPORT`.    |
+| `lookup acme-v02.api.letsencrypt.org ... misbehaving`    | The edge host's own DNS is failing, so no cert can renew. Fix it first.  |
+| `time-out during recursive query / DNS lookup timed out` | TXT record propagation too slow. Raise `delaybeforechecks`.              |
 | `account does not exist`                                 | acme.json is corrupt or partial. Stop, back up, then delete that file.   |
 | `urn:ietf:params:acme:error:rateLimited`                 | LE production rate limit hit. Switch to staging until you fix it.        |
 
@@ -529,19 +570,18 @@ TID=$(docker compose ps -q traefik)
 # List all acme stores (one per resolver):
 docker exec "$TID" ls -la /letsencrypt/
 
-# Pretty-print every resolver's certs:
-docker exec "$TID" sh -c 'for f in /letsencrypt/acme-*.json; do
+# Pretty-print every resolver's certs (python3 runs on the host; the traefik image has none):
+for f in $(docker exec "$TID" sh -c 'ls /letsencrypt/acme-*.json'); do
   echo "=== $f ==="
-  python3 -c "
-import json,sys
-with open(sys.argv[1]) as fh: d=json.load(fh)
-for resolver,body in d.items():
-    print(f\"  resolver: {resolver}\")
-    print(f\"    account: {body.get(\\\"Account\\\",{}).get(\\\"Email\\\")}\")
-    for c in body.get(\"Certificates\") or []:
-        print(f\"    cert: {c[\\\"domain\\\"][\\\"main\\\"]} sans={c[\\\"domain\\\"].get(\\\"sans\\\") or []}\")
-" "$f"
-done'
+  docker exec "$TID" cat "$f" | python3 -c '
+import json, sys
+for resolver, body in json.loads(sys.stdin.read() or "{}").items():
+    print("  resolver:", resolver)
+    print("    account:", (body.get("Account") or {}).get("Email"))
+    for c in body.get("Certificates") or []:
+        print("    cert:", c["domain"]["main"], "sans =", c["domain"].get("sans") or [])
+'
+done
 
 # Spot-check one resolver:
 docker exec "$TID" cat /letsencrypt/acme-le-dns-namecheap.json | head -40
@@ -551,7 +591,7 @@ A resolver's file with `"Certificates": null` (or missing the cert you expected)
 
 #### 4. Did the DNS-01 challenge actually publish the TXT record?
 
-When a DNS-01 challenge fails ambiguously, watch the TXT record from outside the host. The record only exists for ~60s during the challenge:
+When a DNS-01 challenge fails ambiguously, watch the TXT record from outside the host. The record exists only during the challenge, for a few minutes with the rendered 120s `delaybeforechecks`:
 
 ```bash
 # From your laptop (NOT the edge host, since you want to test public DNS):
@@ -564,8 +604,10 @@ done
 
 # Empty results during the whole challenge window = lego never wrote the record
 #   -> provider API call is failing silently, check creds + permissions in the logs
+# A hostname instead of a quoted token = a CNAME covers _acme-challenge
+#   -> set LEGO_DISABLE_CNAME_SUPPORT=true (step 5 of "Switching to DNS-01 wildcard")
 # Records appear briefly, then LE still fails
-#   -> raise delaybeforecheck (slow secondaries), or LE was rate-limited
+#   -> raise delaybeforechecks (slow secondaries), or LE was rate-limited
 # Record stays past challenge end (a minute or two)
 #   -> harmless; lego cleans up but doesn't block on it
 ```
@@ -599,7 +641,7 @@ Don't do this casually with the production LE caServer - it counts toward the 50
 
 * **`API Key is invalid` / `No Privilege`** - re-check API access toggle is ON and the eligibility gate (20+ domains, $50 balance, or $50 in 2yr spend). The toggle silently flips OFF if eligibility lapses.
 
-* **Slow propagation only on Namecheap** - their public secondaries are slower than `1.1.1.1`. Raise `delaybeforecheck` to 120s for that resolver, or switch the per-domain override to a faster provider (Cloudflare's TXT publishing is near-instant).
+* **Slow propagation only on Namecheap** - their public secondaries are slower than `1.1.1.1`. Raise `delaybeforechecks` above the rendered 120s for that resolver, or switch the per-domain override to a faster provider (Cloudflare's TXT publishing is near-instant).
 
 * **Validate the API works at all** - without leaving deploy.py, hit the namecheap.domains.getList endpoint by hand and look for `<ApiResponse Status="OK">`:
 
@@ -611,13 +653,23 @@ Don't do this casually with the production LE caServer - it counts toward the 50
 
 * **`401 Unauthorized` / `403 Forbidden`** in the lego output - token is wrong or expired. Regenerate it in the dashboard (DNS Settings → Dynamic DNS → DYN Authentication Token). The token is per-account; one fresh token unblocks every zone in your account.
 
-* **TXT record never appears (`dig` returns empty during challenge)** - ZoneEdit DNS API has a multi-minute publishing delay on shared infra. Symptoms: lego logs `Cannot find TXT record` after the 60s `delaybeforecheck` window. Two fixes:
+* **`704: Only _acme-challenge TXT records may be updated (example.com)`** - the zone has a wildcard CNAME, so lego tried to write the challenge at `example.com`. The credentials are fine. On the edge host:
 
-  1. **Raise `delaybeforecheck` to 180s** - edit the rendered remote `docker-compose.yml` or temporarily add to `lan-edge/.env`:
+  ```bash
+  cd ~/blondie-edge
+  printf '\nLEGO_DISABLE_CNAME_SUPPORT=true\n' >> .env
+  docker compose up -d --force-recreate traefik
+  ```
+
+  Add the same line to the local `lan-edge/.env`, because the next deploy overwrites the remote file.
+
+* **TXT record never appears (`dig` returns empty during challenge)** - ZoneEdit DNS API has a multi-minute publishing delay on shared infra. Symptoms: lego logs `Cannot find TXT record` after the 120s `delaybeforechecks` window. Two fixes:
+
+  1. **Raise `delaybeforechecks` to 300s** - edit the rendered `docker-compose.yml` on the edge host, and repeat the edit after each deploy, which renders the file again:
 
      ```bash
-     # On the host's lan-edge directory:
-     sed -i 's/delaybeforecheck=60/delaybeforecheck=180/' docker-compose.yml
+     cd ~/blondie-edge
+     sed -i '/le-dns-zoneedit/s/delaybeforechecks=120s/delaybeforechecks=300s/' docker-compose.yml
      docker compose up -d --force-recreate traefik
      ```
 
@@ -627,7 +679,7 @@ Don't do this casually with the production LE caServer - it counts toward the 50
 
 #### `unrecognized DNS provider: <name>` at startup
 
-Lego (Traefik's ACME library) only knows the providers in <https://go-acme.github.io/lego/dns/>. Any other value of `dns_provider:` produces this error and the resolver fails to start. Common gotcha: ZoneEdit isn't on the list - see "ZoneEdit-hosted domains" above for the HTTP-01 fallback or DNS-migration paths.
+Lego (Traefik's ACME library) only knows the providers in <https://go-acme.github.io/lego/dns/>. Any other value of `dns_provider:` produces this error and the resolver fails to start. Common gotcha: `zoneedit` needs Traefik v3.5.1 or newer - see step 2 of [Switching to DNS-01 wildcard](#switching-to-dns-01-wildcard).
 
 #### Stale `acme.json` from a pre-multi-resolver deploy
 

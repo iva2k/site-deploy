@@ -1823,7 +1823,8 @@ def build_unified_deploy_script(
       1. Setup variables, sudo helper.
       2. Pre-flight: docker / docker-compose / docker-info / KVM / port check
          with self-detection of our own running traefik.
-      3. Optional backup of existing .env and dynamic/routes.yml.
+      3. Backup (when ``do_backup``) of every existing remote file that
+         ``files`` overwrites. A failed copy exits 20 before any upload.
       4. File uploads via base64 heredocs (no rsync / scp needed,
          everything goes through the existing ssh stdin pipe).
       5. ``docker compose up -d`` (unless ``no_up``).
@@ -1940,12 +1941,13 @@ def build_unified_deploy_script(
 
     # ---- optional backup ----
     if do_backup:
+        backup_paths = " ".join(shlex.quote(relpath) for relpath, _ in files)
         add('echo "=== backup existing config ==="')
         add('if eval cd "$REMOTE_DIR" 2>/dev/null; then')
         add("    TS=$(date +%Y%m%d-%H%M%S)")
-        add("    for f in .env dynamic/routes.yml; do")
+        add(f"    for f in {backup_paths}; do")
         add('        if [ -f "$f" ]; then')
-        add('            cp "$f" "$f.bak-$TS"')
+        add('            cp "$f" "$f.bak-$TS" || { echo "  FAIL: could not back up $f"; exit 20; }')
         add('            echo "  backed up $f -> $f.bak-$TS"')
         add("        fi")
         add("    done")
@@ -2484,7 +2486,7 @@ def _deploy(
         sudo_password=sudo_password,
         use_sudo=not args.no_sudo,
         files=files,
-        do_backup=not args.reuse,
+        do_backup=True,
         do_recreate=args.recreate,
         no_up=args.no_up,
     )
@@ -2513,6 +2515,13 @@ def _deploy(
         # remediation hints inferred from the streamed output were already
         # printed inline by the bash side; nothing more to add here unless
         # we want to re-print apache/nginx-specific blocks.
+        return 1
+    if rc == 20:
+        print(
+            "\n  A remote file could not be backed up, so nothing was pushed.\n"
+            f"  Check free space and permissions in {args.remote_dir} on the remote.",
+            file=sys.stderr,
+        )
         return 1
     if rc == 31:
         print(
