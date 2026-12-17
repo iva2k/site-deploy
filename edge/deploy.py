@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import getpass
 import ipaddress
 import json
@@ -639,7 +640,7 @@ def build_apache_fallback(default_domain: str | None, default_resolver: str) -> 
     router_block = f"""    # ---------- apache-default: requests for hosts without specific DNS ----------
     # Rewrites Host header to '{default_domain}' so Apache serves these
     # with its default vhost. priority 1 keeps it strictly below the
-    # specific apache router (which has its own narrowed HostRegexp).
+    # specific apache routers (priority 2, each with a narrowed HostRegexp).
     apache-default:
       rule: "HostRegexp(`.+`)"
       priority: 1
@@ -761,7 +762,7 @@ def build_apache_routers_yaml(
             f"(resolver {name}) ----------\n"
             f"    {router_id}:\n"
             f"      rule: '{rule}'\n"
-            f"      priority: 1\n"
+            f"      priority: 2\n"
             f"      entryPoints:\n"
             f"        - websecure\n"
             f"      service: apache\n"
@@ -1043,6 +1044,28 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
+def repair_console_output() -> None:
+    """Turn the Windows console's newline handling back on if a child left it off.
+
+    An MSYS2 / Cygwin ssh shares this script's console and can exit with
+    ``ENABLE_PROCESSED_OUTPUT`` cleared. The console then draws each
+    CR LF as the glyphs ``♪◙`` and never starts a new line. Call this
+    after every ssh child that inherits the console. Does nothing on
+    other platforms or when stdout is redirected.
+    """
+    if sys.platform != "win32":
+        return
+    enable_processed_output = 0x0001
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetStdHandle.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel32.GetStdHandle(-11))  # STD_OUTPUT_HANDLE
+    mode = ctypes.c_ulong()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return
+    if not mode.value & enable_processed_output:
+        kernel32.SetConsoleMode(handle, mode.value | enable_processed_output)
+
+
 def _ssh_run_clean(
     cmd: list[str],
     stdin_input: str | None = None,
@@ -1124,6 +1147,7 @@ def run_streaming_ssh(cmd: list[str], script: str) -> int:
                 line_bytes = proc.stdout.readline()
                 if not line_bytes:
                     break
+                repair_console_output()
                 sys.stdout.write(line_bytes.decode("utf-8", errors="replace"))
                 sys.stdout.flush()
         except KeyboardInterrupt:
@@ -1221,9 +1245,12 @@ def can_connect_without_password(ssh_bin: str, ssh_target: str, identity: str | 
         cmd += ["-p", str(port)]
     cmd += [ssh_target, "true"]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        # BatchMode never reads input; DEVNULL keeps ssh off the console.
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15)
     except (subprocess.TimeoutExpired, OSError):
         return False
+    finally:
+        repair_console_output()
     return result.returncode == 0
 
 
@@ -1299,6 +1326,8 @@ def verify_ssh_password(
             pass
         print("  ssh test connection timed out.", file=sys.stderr)
         return None
+    finally:
+        repair_console_output()
 
     if proc.returncode == 0:
         print("  Password accepted.\n")
@@ -1377,6 +1406,8 @@ def open_ssh_master(ssh_bin: str, ssh_target: str, identity: str | None, port: i
     except FileNotFoundError:
         print(f"  {ssh_bin} not found.", file=sys.stderr)
         return False
+    finally:
+        repair_console_output()
     if result.returncode != 0:
         return False
 
@@ -2349,9 +2380,10 @@ def _deploy(
 
         # Fallback for hosts without DNS. Config can supply "" explicitly
         # to mean "no fallback", or a string to mean that default domain.
-        cfg_default_domain = config_get(config, "apache.default_domain")
-        if cfg_default_domain is not None:
-            apache_default_domain = cfg_default_domain or None
+        # config_get() reports "" as absent, so read the key directly.
+        cfg_apache = config.get("apache")
+        if isinstance(cfg_apache, dict) and cfg_apache.get("default_domain") is not None:
+            apache_default_domain = cfg_apache["default_domain"] or None
         else:
             sample = apache_domains_struct[0]["main"] if apache_domains_struct else None
             fb_hint = f" (e.g. {sample})" if sample else ""
@@ -2560,7 +2592,8 @@ def _deploy(
     if args.no_logs:
         return 0
 
-    print("\nTailing Traefik logs (Ctrl-C to exit):")
+    print("\nDeploy finished. Following the live Traefik log, which runs until you press Ctrl-C.")
+    print("Ctrl-C stops only this view; Traefik keeps running. Pass --no-logs to skip it.\n")
     try:
         subprocess.run(
             [
@@ -2574,6 +2607,8 @@ def _deploy(
         )
     except KeyboardInterrupt:
         pass
+    finally:
+        repair_console_output()
     return 0
 
 
