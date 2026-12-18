@@ -53,6 +53,8 @@ In the site repo, open **Settings → Environments → New environment**, name i
 | `SSH_KNOWN_HOSTS` | the host key lines |
 | `SSH_PORT` | only if not 22 |
 
+The site's deploy key belongs in this secret and nowhere else: not in your `~/.ssh`, and not in any other GitHub setting. It is separate from the key you use to push to GitHub and from your own login to the server.
+
 A private repo calling this public workflow needs the default **Settings → Actions → General** setting, which allows all actions and reusable workflows. If you've restricted it, allow `iva2k/site-deploy`.
 
 ### 3. Add the workflow and vhost conf to the site repo
