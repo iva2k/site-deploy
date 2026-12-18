@@ -1,0 +1,201 @@
+# Reusable workflow: upload a site repository to its directory on the server
+# with rsync over SSH. Site repos call it; see examples/deploy.yml.
+#
+# The server side is prepared by scripts/site-setup.sh: one deploy user per
+# site, with no sudo. So this job never reloads Apache. When a site's vhost
+# conf changes, an admin installs it with scripts/site-apply-conf.sh, and this
+# job warns on every deploy until that has happened.
+name: Deploy (rsync)
+
+on:
+  workflow_call:
+    inputs:
+      deploy_path:
+        description: Absolute directory on the server, e.g. /var/www/example.com
+        type: string
+        required: true
+      source:
+        description: Directory of the repository whose contents are uploaded
+        type: string
+        default: .
+      exclude:
+        description: Extra rsync exclude patterns, one per line
+        type: string
+        default: ''
+      vhost_conf:
+        description: >-
+          Vhost conf, relative to source (e.g. example.com.conf). After the
+          upload, the job warns if it differs from the installed copy in
+          /etc/apache2/sites-available.
+        type: string
+        default: ''
+      stamp_file:
+        description: >-
+          If set, a JSON deploy stamp (sha, ref, time, run_url, repository) is
+          written at this path, relative to source, and uploaded with the site.
+          Keep it outside the DocumentRoot.
+        type: string
+        default: ''
+      environment:
+        description: GitHub environment that holds the SSH secrets
+        type: string
+        default: production
+    secrets:
+      # Not marked required: a missing one is reported by name in
+      # "Configure SSH", with what to fix.
+      SSH_HOST:
+        description: Server host name or IP
+        required: false
+      SSH_USER:
+        description: The site's deploy user
+        required: false
+      SSH_KEY:
+        description: That user's private key
+        required: false
+      SSH_PORT:
+        description: SSH port, if not 22
+        required: false
+      SSH_KNOWN_HOSTS:
+        description: Server host keys, as printed by site-setup.sh
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: site-deploy-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      DEPLOY_PATH: ${{ inputs.deploy_path }}
+      SOURCE_DIR: ${{ inputs.source }}
+      EXTRA_EXCLUDE: ${{ inputs.exclude }}
+      VHOST_CONF: ${{ inputs.vhost_conf }}
+      STAMP_FILE: ${{ inputs.stamp_file }}
+    steps:
+      - name: Check inputs
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          path=${DEPLOY_PATH%/}
+          [[ $path =~ ^(/[A-Za-z0-9._-]+){2,}$ ]] ||
+            fail "deploy_path must be an absolute path at least two levels deep, such as /var/www/example.com (got '$DEPLOY_PATH')"
+          [[ /$path/ != */./* && /$path/ != */../* ]] ||
+            fail "deploy_path must not contain . or .. segments"
+          for rel in "$SOURCE_DIR" "$VHOST_CONF" "$STAMP_FILE"; do
+            [[ $rel != /* && /$rel/ != */../* ]] ||
+              fail "'$rel' must be a relative path without .. (source is relative to the repository; vhost_conf and stamp_file to source)"
+          done
+          echo "DEPLOY_PATH=$path" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Configure SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          missing=()
+          [ -n "$SSH_HOST" ] || missing+=(SSH_HOST)
+          [ -n "$SSH_USER" ] || missing+=(SSH_USER)
+          [ -n "$SSH_KEY" ] || missing+=(SSH_KEY)
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing secrets: ${missing[*]}. Define them in this repo's '$ENVIRONMENT' environment, and name each one in the caller's 'secrets:' block."
+            exit 1
+          fi
+          port=${SSH_PORT:-22}
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          else
+            echo "::warning::SSH_KNOWN_HOSTS is not set, so this run trusts whatever host key the server presents."
+            ssh-keyscan -p "$port" -H "$SSH_HOST" > ~/.ssh/known_hosts
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+          cat > ~/.ssh/config <<EOF
+          Host deploy-target
+            HostName $SSH_HOST
+            Port $port
+            User $SSH_USER
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            UserKnownHostsFile ~/.ssh/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Write deploy stamp
+        if: env.STAMP_FILE != ''
+        run: |
+          jq -nc \
+            --arg sha "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF_NAME" \
+            --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            '{sha: $sha, ref: $ref, time: $time, run_url: $run_url, repository: $repository}' \
+            > "${SOURCE_DIR%/}/$STAMP_FILE"
+
+      - name: Upload with rsync
+        run: |
+          [ -d "$SOURCE_DIR" ] || { echo "::error::source '$SOURCE_DIR' is not a directory"; exit 1; }
+          excludes=(--exclude=.git --exclude=.github --exclude=.DS_Store --exclude=Thumbs.db)
+          while read -r pattern; do
+            [ -z "$pattern" ] || excludes+=("--exclude=$pattern")
+          done <<< "$EXTRA_EXCLUDE"
+
+          # -rlt rather than -a: the runner's owner, group and modes mean
+          # nothing on the server. New files get the modes below and group
+          # www-data from the setgid site directory. Without -p, rsync never
+          # chmods a new directory, which would clear its inherited setgid bit
+          # (the deploy user is not in www-data). Files already on the server
+          # keep their modes; site-setup.sh resets them.
+          rsync -rltz --delete --omit-dir-times --itemize-changes \
+            --chmod=D750,F640 \
+            "${excludes[@]}" \
+            "${SOURCE_DIR%/}/" "deploy-target:$DEPLOY_PATH/"
+
+      - name: Check vhost conf
+        if: env.VHOST_CONF != ''
+        run: |
+          name=${VHOST_CONF##*/}
+          site=${name%.conf}
+          deployed=$DEPLOY_PATH/${VHOST_CONF#./}
+          installed=/etc/apache2/sites-available/$name
+          rc=0
+          # Paths are quoted here (%q) on purpose, for the remote shell.
+          # shellcheck disable=SC2029
+          ssh deploy-target "cmp -s -- $(printf '%q' "$deployed") $(printf '%q' "$installed")" || rc=$?
+          case $rc in
+            0)
+              echo "$installed matches the deployed $VHOST_CONF."
+              ;;
+            255)
+              echo "::error::SSH failed while comparing the vhost conf."
+              exit 1
+              ;;
+            *)
+              cmd="sudo site-apply-conf.sh $site"
+              [ "$deployed" = "/var/www/$site/$name" ] || cmd="$cmd --conf $deployed"
+              msg="$VHOST_CONF isn't installed yet, or differs from the copy Apache uses. To apply it, run on the server: $cmd"
+              echo "::warning title=Vhost conf not applied::$msg"
+              printf '### Vhost conf not applied\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac

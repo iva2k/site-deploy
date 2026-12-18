@@ -1,0 +1,78 @@
+# site-deploy
+
+Shared deployment for static sites that Apache serves from one server, published from GitHub Actions with rsync over SSH. Each site repo keeps its own content and vhost conf. This repo holds the workflow they call and the server scripts they share.
+
+## What's here
+
+| Path | What it is |
+| --- | --- |
+| [`.github/workflows/deploy-rsync.yml`](.github/workflows/deploy-rsync.yml) | Reusable workflow that site repos call to deploy |
+| [`scripts/site-setup.sh`](scripts/site-setup.sh) | Server: creates or repairs a site's deploy user, directory and SSH key |
+| [`scripts/site-apply-conf.sh`](scripts/site-apply-conf.sh) | Server: installs a site's vhost conf after you've reviewed it |
+| [`examples/deploy.yml`](examples/deploy.yml) | Caller workflow to copy into a site repo |
+| [`examples/example.com.conf`](examples/example.com.conf) | Starting point for a site's vhost conf |
+| [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site, key rotation, troubleshooting |
+
+## How it fits together
+
+- **One deploy user per site.** Each site has its own user, such as `deploy-example-com`. It has no sudo and isn't in the `www-data` group. The site's directory `/var/www/example.com` belongs to that user with group `www-data` and mode `2750`. Apache reads it through the group, and other sites' deploy users can't read it at all. A leaked key from one site's repo can change only that site.
+- **A deploy is an rsync.** The site repo is copied into its directory. Nothing runs as root.
+- **Vhost confs are reviewed, not deployed.** Anyone who can edit a vhost conf can run commands as root (through piped logs, for example). So Apache doesn't read confs from the deployed tree. An admin reviews each change and installs a root-owned copy with `site-apply-conf.sh`. Until then, every deploy shows a warning that the conf isn't applied. Content and `.htaccess` changes take effect immediately.
+- **Nothing server-specific lives here.** Host names, users, keys and paths all come from the calling repo.
+
+## Use it from a site repo
+
+Copy [`examples/deploy.yml`](examples/deploy.yml) to `.github/workflows/deploy.yml` in the site repo:
+
+```yaml
+jobs:
+  deploy:
+    uses: iva2k/site-deploy/.github/workflows/deploy-rsync.yml@v1
+    with:
+      deploy_path: /var/www/example.com
+      vhost_conf: example.com.conf
+    secrets:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+      SSH_PORT: ${{ secrets.SSH_PORT }}
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+```
+
+The secrets live in the site repo's `production` environment. GitHub still requires the caller to name each one under `secrets:`; any secret left out reaches the workflow as an empty string.
+
+### Inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `deploy_path` | required | Absolute directory on the server, such as `/var/www/example.com` |
+| `source` | `.` | Directory of the repo whose contents are uploaded |
+| `exclude` | none | Extra rsync exclude patterns, one per line. `.git`, `.github`, `.DS_Store` and `Thumbs.db` are always excluded. |
+| `vhost_conf` | none | The site's conf, relative to `source`. After the upload the job warns if it differs from the installed copy. |
+| `stamp_file` | none | Writes a JSON stamp (`sha`, `ref`, `time`, `run_url`, `repository`) at this path, relative to `source`, and uploads it with the site. Keep it outside the DocumentRoot. |
+| `environment` | `production` | GitHub environment holding the secrets |
+
+### Secrets
+
+| Secret | Value |
+| --- | --- |
+| `SSH_HOST` | Server host name or IP |
+| `SSH_USER` | The site's deploy user |
+| `SSH_KEY` | That user's private key |
+| `SSH_KNOWN_HOSTS` | The server's host keys, as printed by `site-setup.sh`. If it's missing, the job trusts whatever key the server presents and warns about it. |
+| `SSH_PORT` | Optional, if not 22 |
+
+## Versioning
+
+Site repos call `@v1`, a tag that moves forward through compatible changes. To change the workflow:
+
+1. Push the change to a branch, point one site's caller at it (`@my-branch`), and deploy that site.
+2. Merge, then move the tag:
+
+   ```bash
+   git tag -f v1 && git push -f origin v1
+   ```
+
+3. A change that breaks callers, such as a renamed or removed input, gets `v2`. Each site moves when you update its caller.
+
+Changes to `scripts/` reach the server when you pull this repo there (see [server setup](docs/server-setup.md)).
