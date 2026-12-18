@@ -128,6 +128,8 @@ if [ "$new_key" = 1 ] || [ ! -s "$ssh_dir/authorized_keys" ]; then
   private_key=$(cat "$tmp/key")
   # restrict: no forwarding and no terminal; running a command (rsync) works.
   # Written as the user, so a symlinked ~/.ssh can't redirect a root write.
+  # $1 is expanded by the inner sh, so the single quotes are intended.
+  # shellcheck disable=SC2016
   printf 'restrict %s\n' "$(cat "$tmp/key.pub")" |
     runuser -u "$user" -- sh -c \
       'umask 077 && mkdir -p "$1" && chmod 700 "$1" && cat > "$1/authorized_keys" && chmod 600 "$1/authorized_keys"' \
