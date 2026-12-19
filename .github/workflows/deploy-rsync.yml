@@ -15,7 +15,10 @@ on:
         type: string
         required: true
       source:
-        description: Directory of the repository whose contents are uploaded
+        description: >-
+          Directory of the repository whose contents are uploaded. If it is a
+          subdirectory, only it (and files at the repository root) is checked
+          out, so other files in the repository never reach the runner.
         type: string
         default: .
       exclude:
@@ -81,6 +84,7 @@ jobs:
       STAMP_FILE: ${{ inputs.stamp_file }}
     steps:
       - name: Check inputs
+        id: inputs
         run: |
           fail() { echo "::error::$*"; exit 1; }
           path=${DEPLOY_PATH%/}
@@ -93,10 +97,20 @@ jobs:
               fail "'$rel' must be a relative path without .. (source is relative to the repository; vhost_conf and stamp_file to source)"
           done
           echo "DEPLOY_PATH=$path" >> "$GITHUB_ENV"
+          # Sparse checkout pattern for a subdirectory source; empty for the
+          # whole repository.
+          src=${SOURCE_DIR#./}
+          src=${src%/}
+          if [ "$src" = . ]; then src=; fi
+          echo "sparse=$src" >> "$GITHUB_OUTPUT"
 
+      # With sparse-checkout set, checkout fetches with --filter=blob:none, so
+      # files outside source are never downloaded, not just left unwritten.
+      # This lets a repository keep private files next to its site.
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          sparse-checkout: ${{ steps.inputs.outputs.sparse }}
 
       - name: Configure SSH
         env:

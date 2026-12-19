@@ -46,7 +46,7 @@ The secrets live in the site repo's `production` environment. GitHub still requi
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `deploy_path` | required | Absolute directory on the server, such as `/var/www/example.com` |
-| `source` | `.` | Directory of the repo whose contents are uploaded |
+| `source` | `.` | Directory of the repo whose contents are uploaded. If it's a subdirectory, the runner checks out only it (plus files at the repo root), so a repo can keep private files next to its site. |
 | `exclude` | none | Extra rsync exclude patterns, one per line. `.git`, `.github`, `.DS_Store` and `Thumbs.db` are always excluded. |
 | `vhost_conf` | none | The site's conf, relative to `source`. After the upload the job warns if it differs from the installed copy. |
 | `stamp_file` | none | Writes a JSON stamp (`sha`, `ref`, `time`, `run_url`, `repository`) at this path, relative to `source`, and uploads it with the site. Keep it outside the DocumentRoot. |
