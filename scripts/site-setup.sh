@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Prepare the server for one site deployed with site-deploy. Run as root:
+# Prepare the server for one site deployed with site-hosting. Run as root:
 #
 #   sudo site-setup.sh example.com [--ssh-host HOST]
 #

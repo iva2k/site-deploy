@@ -1,14 +1,14 @@
-# Example deploy config for lan-edge/deploy.py.
+# Example deploy config for edge/deploy.py.
 #
 # Copy to config.yaml (which is .gitignored) and edit. deploy.py auto-detects
 # config.{yaml,yml,toml,json} next to this file, so just dropping it here is
 # enough:
 #
-#     ./lan-edge/deploy.py user@edge-host
+#     ./edge/deploy.py user@edge-host
 #
 # Or pass the path explicitly (errors if the file is missing):
 #
-#     ./lan-edge/deploy.py user@edge-host --config /elsewhere/myconfig.yaml
+#     ./edge/deploy.py user@edge-host --config /elsewhere/myconfig.yaml
 #
 # Any field absent here still falls back to the interactive prompt, so you
 # can use this file to lock down just the parts you want to keep stable
@@ -58,7 +58,7 @@ acme:
   # Each provider reads its credentials from specific env vars; e.g.
   # cloudflare wants CLOUDFLARE_DNS_API_TOKEN, route53 wants
   # AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_REGION. Drop
-  # them in lan-edge/.env on the remote (deploy.py only writes
+  # them in edge/.env on the remote (deploy.py only writes
   # ACME_EMAIL there; you append the provider vars manually). Lego
   # picks them up automatically via env_file: .env in the compose.
   #
@@ -146,7 +146,7 @@ apache:
   # router by resolver group, so each domain's certs come from its
   # own provider. Each DNS provider's API env vars (e.g. both
   # CLOUDFLARE_DNS_API_TOKEN and NAMECHEAP_API_KEY) live side-by-side
-  # in lan-edge/.env on the remote - lego only uses the env vars for
+  # in edge/.env on the remote - lego only uses the env vars for
   # the resolver actually running.
   #
   # An empty list (or omitting this key entirely) gives a wide-open

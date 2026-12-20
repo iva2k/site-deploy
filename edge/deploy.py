@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-# lan-edge/deploy.py
+# edge/deploy.py
 """Deploy the LAN edge Traefik stack to a remote server over SSH.
 
 Interviews the operator for site-specific values (ACME email, public
-hostnames, LAN target URLs), assembles the lan-edge/ files in memory,
+hostnames, LAN target URLs), assembles the edge/ files in memory,
 and pushes them to the server inside a single ssh+bash session that
 also runs ``docker compose up -d`` and post-launch checks. One auth
 attempt for the whole deploy keeps fail2ban / sshguard happy on
@@ -31,6 +31,8 @@ Usage:
     python deploy.py edge-host -i ~/.ssh/id_ed25519 -p 2222
     python deploy.py edge-host --reuse                 # keep remote .env / routes.yml
     python deploy.py edge-host --no-multiplex          # one prompt per command
+    python deploy.py edge-host --config ../other/config.yaml --env-file /tmp/edge.env
+    python deploy.py edge-host --config config.yaml --render-only out/   # write files locally, no SSH
 """
 
 from __future__ import annotations
@@ -133,7 +135,7 @@ APACHE_REMEDIATION = """\
        sudo apachectl configtest && sudo systemctl reload apache2
 
      Then uncomment the `lamp` router and service in
-     lan-edge/dynamic/routes.yml so Traefik routes the bare domain to
+     edge/dynamic/routes.yml so Traefik routes the bare domain to
      Apache (see the README's "Coexistence Option 2" section).
 
   2. Stop Apache entirely (if it's no longer serving anything you need):
@@ -286,7 +288,7 @@ def load_config(path: Path) -> dict:
                 f'  "{sys.executable}" -m pip install pyyaml\n\n'
                 "Or invoke deploy.py via a different interpreter (e.g. one in your\n"
                 "conda env where pyyaml is already installed):\n\n"
-                "  python lan-edge/deploy.py ...\n\n"
+                "  python edge/deploy.py ...\n\n"
                 "Or rewrite the config as TOML / JSON - the schema is identical and\n"
                 "both formats work with stdlib alone."
             ) from None
@@ -900,6 +902,19 @@ def _parse_env_keys(text: str) -> set[str]:
     return keys
 
 
+def mask_env_lines(env_text: str) -> list[str]:
+    """The lines of a .env body with every value replaced by its length, so the
+    deploy log shows which variables are set without showing secrets."""
+    out = []
+    for line in env_text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or line.lstrip().startswith("#"):
+            out.append(line)
+        else:
+            out.append(f"{key}=<{len(value)} chars>" if value else f"{key}=")
+    return out
+
+
 def render_env(acme_email: str, local_env_path: Path | None = None) -> str:
     """Build the .env body that gets pushed to the remote.
 
@@ -914,7 +929,7 @@ def render_env(acme_email: str, local_env_path: Path | None = None) -> str:
     for keeping DNS provider secrets (``CLOUDFLARE_DNS_API_TOKEN``,
     ``NAMECHEAP_API_KEY``, ``ZONEEDIT_AUTH_TOKEN``, etc.) under local
     version control of the host running deploy.py - drop them in
-    ``lan-edge/.env`` (which is gitignored) and they get pushed
+    ``edge/.env`` (which is gitignored) and they get pushed
     alongside the rest of the deploy on every run.
     """
     local_text = ""
@@ -923,7 +938,7 @@ def render_env(acme_email: str, local_env_path: Path | None = None) -> str:
         local_text = local_env_path.read_text(encoding="utf-8")
         local_keys = _parse_env_keys(local_text)
 
-    parts = ["# Rendered by lan-edge/deploy.py. Edit on the server to change values."]
+    parts = ["# Rendered by edge/deploy.py. Edit on the server to change values."]
     if "ACME_EMAIL" not in local_keys:
         parts.append(f"ACME_EMAIL={acme_email}")
     if "TRAEFIK_DASHBOARD_AUTH" not in local_keys:
@@ -933,7 +948,7 @@ def render_env(acme_email: str, local_env_path: Path | None = None) -> str:
     if local_text:
         # Trailing newline before the marker so the local file's first
         # line doesn't run into the rendered header.
-        sep = "\n# --- Appended from local lan-edge/.env (kept gitignored) ---\n"
+        sep = "\n# --- Appended from local edge/.env (kept gitignored) ---\n"
         if not local_text.endswith("\n"):
             local_text += "\n"
         return rendered + sep + local_text
@@ -2109,9 +2124,30 @@ def main() -> int:
         "Schema documented in the README 'TLS / Let's Encrypt' section. Any "
         "field missing from the config still falls back to the interactive prompt.",
     )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Local .env whose variables (DNS provider credentials and other secrets) are "
+        "merged into the pushed .env. Default: .env next to deploy.py. Lets the instance "
+        "keep its secrets outside this repo.",
+    )
+    parser.add_argument(
+        "--render-only",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Render docker-compose.yml and dynamic/routes.yml into DIR and stop: no SSH, "
+        "nothing pushed. The .env is not written. Use it to diff a deploy against the server.",
+    )
     args = parser.parse_args()
+    if args.env_file is not None and not args.env_file.exists():
+        parser.error(f"--env-file {args.env_file} does not exist")
 
-    print(f"\nDeploying lan-edge -> {args.ssh_target}:{args.remote_dir}\n")
+    if args.render_only is not None:
+        print(f"\nRendering edge files into {args.render_only} (no SSH)\n")
+    else:
+        print(f"\nDeploying edge -> {args.ssh_target}:{args.remote_dir}\n")
 
     # Config resolution: explicit --config wins (and errors on missing); else
     # auto-detect config.{yaml,yml,toml,json} next to this script. The names
@@ -2131,6 +2167,9 @@ def main() -> int:
         if args.config is not None:
             print(f"  Loaded config: {config_path}")
         print()
+
+    if args.render_only is not None:
+        return _deploy(args, None, [], [], sudo_password=None, config=config)
 
     tools = find_tools()
     print("  Discovered toolchain:")
@@ -2248,7 +2287,7 @@ def main() -> int:
 
 def _deploy(
     args: argparse.Namespace,
-    tools: SshTools,
+    tools: SshTools | None,
     ssh_prefix: list[str],
     sshopts: list[str],
     *,
@@ -2399,10 +2438,10 @@ def _deploy(
         prod1_resolver = resolver_name(tls_mode, dns_provider)
 
         # Pull DNS provider secrets (Cloudflare token, Namecheap key,
-        # ZoneEdit auth token, ...) from a local lan-edge/.env if it
+        # ZoneEdit auth token, ...) from a local edge/.env if it
         # exists. Anything defined locally takes precedence over the
         # rendered ACME_EMAIL/TRAEFIK_DASHBOARD_AUTH defaults.
-        local_env_path = HERE / ".env"
+        local_env_path = args.env_file or HERE / ".env"
         env_text = render_env(acme_email, local_env_path=local_env_path)
         if local_env_path.exists():
             print(f"  Merging local {local_env_path.name} into pushed .env (gitignored, OK to hold secrets)")
@@ -2422,8 +2461,8 @@ def _deploy(
             default_dns_provider=dns_provider,
         )
 
-        print("\nRendered .env:")
-        for line in env_text.splitlines():
+        print("\nRendered .env (values hidden):")
+        for line in mask_env_lines(env_text):
             print(f"  {line}")
         print("\nRouter / service summary:")
         print(f"  dev1            {dev1_host}  ->  {dev1_url}    [resolver: {dev1_resolver}]")
@@ -2503,16 +2542,28 @@ def _deploy(
         ]
     else:
         # --reuse skips the interview, but if the user keeps secrets in
-        # the local lan-edge/.env we still want to push it so updates to
+        # the local edge/.env we still want to push it so updates to
         # DNS provider tokens etc. land on the remote without manual scp.
         # No interview = no rendered ACME_EMAIL header, so push the local
         # file verbatim. If there's no local .env we leave the remote
         # alone (current --reuse behavior).
-        reuse_local_env = HERE / ".env"
+        reuse_local_env = args.env_file or HERE / ".env"
         if reuse_local_env.exists():
             print(f"  --reuse: pushing local {reuse_local_env.name} verbatim to refresh remote secrets")
             files.append((".env", reuse_local_env.read_bytes()))
 
+    if args.render_only is not None:
+        out = args.render_only
+        for rel, data in files:
+            if rel in (".env", "README.md"):
+                continue
+            target = out / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            print(f"  wrote {target}")
+        return 0
+
+    assert tools is not None, "SSH tools are discovered for every run that pushes"
     script = build_unified_deploy_script(
         remote_dir=args.remote_dir,
         sudo_password=sudo_password,

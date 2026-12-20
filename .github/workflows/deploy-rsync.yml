@@ -74,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     concurrency:
-      group: site-deploy-${{ github.repository }}-${{ inputs.environment }}
+      group: site-hosting-${{ github.repository }}-${{ inputs.environment }}
       cancel-in-progress: false
     env:
       DEPLOY_PATH: ${{ inputs.deploy_path }}

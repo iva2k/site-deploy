@@ -1,6 +1,6 @@
-# site-deploy
+# site-hosting
 
-Shared deployment for static sites that Apache serves from one server, published from GitHub Actions with rsync over SSH. Each site repo keeps its own content and vhost conf. This repo holds the workflow they call and the server scripts they share.
+Shared hosting for static sites that Apache serves from one server behind Traefik. Sites are published from GitHub Actions with rsync over SSH; Traefik terminates TLS and routes each domain to Apache. Each site repo keeps its own content and vhost conf. This repo holds the workflow they call, the server scripts they share, and the edge stack in front of them. Nothing server-specific lives here: the server's own edge config and secrets stay with whoever runs it.
 
 ## What's here
 
@@ -13,6 +13,7 @@ Shared deployment for static sites that Apache serves from one server, published
 | [`examples/example.com.conf`](examples/example.com.conf) | Starting point for a site's vhost conf |
 | [`examples/AGENTS.md`](examples/AGENTS.md) | Instructions for coding agents, copied unchanged into every site repo |
 | [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site, key rotation, troubleshooting |
+| [`edge/`](edge/README.md) | The edge: Traefik with Let's Encrypt (HTTP-01 and DNS-01), routes to Apache and LAN hosts, and `deploy.py`, which renders and pushes it over SSH from an instance config (`--config`, `--env-file`) |
 
 ## How it fits together
 
@@ -28,7 +29,7 @@ Copy [`examples/deploy.yml`](examples/deploy.yml) to `.github/workflows/deploy.y
 ```yaml
 jobs:
   deploy:
-    uses: iva2k/site-deploy/.github/workflows/deploy-rsync.yml@v1
+    uses: iva2k/site-hosting/.github/workflows/deploy-rsync.yml@v1
     with:
       deploy_path: /var/www/example.com
       vhost_conf: example.com.conf
@@ -76,4 +77,4 @@ Site repos call `@v1`, a tag that moves forward through compatible changes. To c
 
 3. A change that breaks callers, such as a renamed or removed input, gets `v2`. Each site moves when you update its caller.
 
-Changes to `scripts/` reach the server when you pull this repo there (see [server setup](docs/server-setup.md)).
+Changes to `scripts/` reach the server when you pull this repo there (see [server setup](docs/server-setup.md)). Changes to `edge/` reach it with the next `edge/deploy.py` run; `--render-only` writes the files it would push, to compare with the server's first.

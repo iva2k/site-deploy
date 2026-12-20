@@ -1,4 +1,4 @@
-# Deploys this site with the shared workflow from iva2k/site-deploy.
+# Deploys this site with the shared workflow from iva2k/site-hosting.
 # Copy to .github/workflows/deploy.yml in a site repo and set the inputs.
 name: Deploy
 
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   deploy:
-    uses: iva2k/site-deploy/.github/workflows/deploy-rsync.yml@v1
+    uses: iva2k/site-hosting/.github/workflows/deploy-rsync.yml@v1
     with:
       deploy_path: /var/www/example.com
       vhost_conf: example.com.conf

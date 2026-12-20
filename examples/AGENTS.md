@@ -1,7 +1,7 @@
 # Working in a website repo
 
-<!-- One shared file for every website repo that deploys with iva2k/site-deploy. The master copy is
-     examples/AGENTS.md in site-deploy: edit it there, then copy it unchanged into each site repo, next to a
+<!-- One shared file for every website repo that deploys with iva2k/site-hosting. The master copy is
+     examples/AGENTS.md in site-hosting: edit it there, then copy it unchanged into each site repo, next to a
      CLAUDE.md that holds just "@AGENTS.md". Facts about one site go in that site's README.md, not here. -->
 
 This repo is (or contains) a static website. FS1, the Ubuntu home server behind `iva2k.com`, serves it: Traefik
@@ -10,7 +10,7 @@ deployed, anything unusual) are in the **README.md next to this file**; open wor
 Read both before changing anything.
 
 Not every site on FS1 uses this setup. `blondie.bot` (repo `iva2k/blondie`) is not static and keeps its own, more
-elaborate deploy: don't apply this file there, and don't move it onto site-deploy.
+elaborate deploy: don't apply this file there, and don't move it onto site-hosting.
 
 ## Rules
 
@@ -49,7 +49,7 @@ trailers its own harness requires below it, but default mode is no trailer.
   file sits in the site root.
 - **`html/`** in the site root is the DocumentRoot, the only web-visible folder.
 - **`<domain>.conf`** in the site root is the Apache vhost conf for the site and its alias domains.
-- **`.github/workflows/deploy*.yml`** (at the repo root) calls `iva2k/site-deploy/.github/workflows/deploy-rsync.yml@v1`.
+- **`.github/workflows/deploy*.yml`** (at the repo root) calls `iva2k/site-hosting/.github/workflows/deploy-rsync.yml@v1`.
   Its inputs say what is uploaded: `source`, `exclude`, `vhost_conf`, `stamp_file`.
 
 Default style unless the README says otherwise: plain HTML and CSS, no build step, no cookies, no third-party
@@ -71,7 +71,7 @@ After a push that changes it, the run warns **Vhost conf not applied**. The user
 diff it shows:
 
 ```bash
-sudo /opt/site-deploy/scripts/site-apply-conf.sh <domain>
+sudo /opt/site-hosting/scripts/site-apply-conf.sh <domain>
 ```
 
 It runs `apache2ctl configtest` and rolls back if that fails. A conf that uses a new module needs
@@ -91,24 +91,24 @@ browsers remember. So the vhost goes live before DNS points at FS1.
 
 ## Shared repos
 
-| Repo                                     | Host PC                     | FS1                    | Owns                                                        |
-| ---------------------------------------- | --------------------------- | ---------------------- | ----------------------------------------------------------- |
-| `iva2k/site-deploy`                      | `D:\dev\site-deploy`        | `/opt/site-deploy`     | deploy workflow, `site-setup.sh`, `site-apply-conf.sh`      |
-| `iva2k/admin-linux`                      | `D:\dev\admin-linux`        | `~/admin`              | domain DB, DNS records, ddclient, mail, FS1 services        |
-| `iva2k/blondie`, folder `lan-edge/`      | `D:\dev\blondie\lan-edge`   | `~/blondie-edge`       | Traefik: routes and Let's Encrypt certificates              |
+| Repo                 | Host PC                | FS1                                          | Owns                                                                    |
+| -------------------- | ---------------------- | -------------------------------------------- | ----------------------------------------------------------------------- |
+| `iva2k/site-hosting` | `D:\dev\site-hosting`  | `/opt/site-hosting`; the edge in `~/blondie-edge` | deploy workflow, `site-setup.sh`, `site-apply-conf.sh`, edge (Traefik) code |
+| `iva2k/admin-linux`  | `D:\dev\admin-linux`   | `~/admin`                                    | domain DB, DNS records, ddclient, mail, FS1 services, FS1's edge config  |
 
-### site-deploy
+### site-hosting: workflow, server scripts, edge code
 
 - Server setup, adding a site, key rotation and troubleshooting: `docs/server-setup.md`. Templates for a new site:
-  `examples/` (this file, `deploy.yml`, `example.com.conf`).
+  `examples/` (this file, `deploy.yml`, `example.com.conf`). The edge (Traefik, its certificates and `deploy.py`) is
+  documented in `edge/README.md`, including certificate trouble.
 - Site repos call the workflow at tag `v1`. To change it, test from a branch on one site first, then move the tag; a
   change that breaks callers gets `v2`. Details are in its README.
-- `/opt/site-deploy` on FS1 is root-owned and its scripts run as root. Update it only after the user has read the diff:
-  `sudo git -C /opt/site-deploy log -p HEAD..origin/main` after a fetch, then `merge --ff-only`.
+- `/opt/site-hosting` on FS1 is root-owned and its scripts run as root. Update it only after the user has read the
+  diff: `sudo git -C /opt/site-hosting log -p HEAD..origin/main` after a fetch, then `merge --ff-only`.
 - Each site's deploy key lives only in that repo's `production` environment secret `SSH_KEY`. Never copy it anywhere
   else, and never handle it yourself: the user pastes it into GitHub.
 
-### admin-linux: domains and DNS
+### admin-linux: domains, DNS and FS1's edge
 
 - `domains.yaml` is the domain database: every domain's DNS service, ddclient, web profile, mail and records. A site
   appears as `web: fs1` plus `site: {repo: ...}`; alias domains have `master: <main domain>` and no `site`.
@@ -117,20 +117,15 @@ browsers remember. So the vhost goes live before DNS points at FS1.
   `./manage-dyndns.sh dns diff <domain>` (read-only), then `./manage-dyndns.sh dns apply <domain>`, which backs up the
   zone and asks. A domain on parking or other DNS moves with `dns onboard <domain>`.
 - Never touch a domain's existing MX, SPF, DKIM or DMARC records while doing web work.
-- Regenerating `DOMAINS.md`, ddclient, SSH and `sudo -n` rules: follow admin-linux's AGENTS.md.
-
-### lan-edge: Traefik
-
-- The live config is `lan-edge/config.yaml` on the host PC. It is git-ignored and has no other copy; back it up
-  before editing. Sites served by Apache are listed in `apache.domains`, one entry per domain with its `sans`
-  (usually `www.<domain>`) and `tls_mode` (`http-01`, or `dns-01-wildcard` where the DNS provider has an API).
-- `python lan-edge/deploy.py iva2k.com` rewrites FS1's `~/blondie-edge/dynamic/routes.yml` from that config, keeping
-  the old one as `routes.yml.bak-<time>`. **A config missing a domain drops that site's route.** Show the user the
-  `apache.domains` change and get approval before running it.
+- **Traefik routes and certificates:** a domain gets a route and a certificate only when its `domains.yaml` entry
+  has `tls:` (`http-01` for the domain and `www`, or `dns-01 <provider>` for a wildcard). The rest of FS1's edge
+  config is admin-linux's `edge/config.yaml`; its secrets are in `secrets.yaml`. Deploy it from the host PC with
+  `cd D:\dev\admin-linux\edge && ./manage-edge.sh render` (renders and diffs against FS1) and then
+  `./manage-edge.sh deploy`. Show the user the render diff and get approval before deploying: the deploy rewrites
+  FS1's `routes.yml`, and a domain missing from it loses its route.
 - Extra routes for one site (an ops console, say) are separate files in `~/blondie-edge/dynamic/`, installed by that
-  site. A `deploy.py` run leaves them alone.
-- Certificate trouble: see the TLS sections of `lan-edge/README.md`.
-- lan-edge is part of the blondie repo, so changes to it follow blondie's AGENTS.md.
+  site. A deploy leaves them alone.
+- Regenerating `DOMAINS.md`, ddclient, SSH and `sudo -n` rules: follow admin-linux's AGENTS.md.
 
 ## Running commands on FS1
 
@@ -147,15 +142,15 @@ In this order; each step's details are in the repo that owns it.
    `examples/deploy.yml`, a copy of this file plus `CLAUDE.md`, and a README with the site's values (domains, canonical
    name, deploy user, deploy path, what is excluded, extra Apache modules).
 2. **FS1** (user): `sudo a2enmod <modules the conf needs>`, then
-   `sudo /opt/site-deploy/scripts/site-setup.sh <domain> --ssh-host iva2k.com`.
+   `sudo /opt/site-hosting/scripts/site-setup.sh <domain> --ssh-host iva2k.com`.
 3. **GitHub** (user): `production` environment secrets `SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS` from the
    script's output; `SSH_PORT` only if not 22.
 4. **Deploy and install the vhost:** run the workflow, then `site-apply-conf.sh <domain>` (user). Check every name
    with the `curl -H 'Host: ...'` line above: the canonical name gives 200, every other name 301 to it.
 5. **DNS:** in admin-linux's `domains.yaml`, give the domain and each alias `web: fs1`, the `ddns:` that matches
-   its DNS service, and either `site` or `master`; apply each and wait until `nslookup www.<domain> 1.1.1.1` returns FS1's address. Let's Encrypt
+   its DNS service, `tls: http-01`, and either `site` or `master`; apply each and wait until `nslookup www.<domain> 1.1.1.1` returns FS1's address. Let's Encrypt
    limits retries after failures, so don't move on early.
-6. **Traefik:** add each domain to `apache.domains` and run `deploy.py`.
+6. **Traefik:** `./manage-edge.sh render` in admin-linux's `edge/`, review the diff with the user, then `deploy`.
 7. **Check from outside:** `https://` on every name gives the same codes as step 4. `000` means the certificate isn't
    ready yet: look at the Traefik logs on FS1.
 8. **Inventory:** regenerate admin-linux's `DOMAINS.md`.

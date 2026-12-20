@@ -17,10 +17,10 @@ In `/etc/apache2/ports.conf`, set `Listen 127.0.0.1:8080`. Remove `Listen 80` if
 The repo is public, so a plain clone works:
 
 ```bash
-sudo git clone https://github.com/iva2k/site-deploy.git /opt/site-deploy
+sudo git clone https://github.com/iva2k/site-hosting.git /opt/site-hosting
 ```
 
-Update it later with `sudo git -C /opt/site-deploy pull`. Keep the clone root-owned, because the scripts run as root.
+Update it later with `sudo git -C /opt/site-hosting pull`. Keep the clone root-owned, because the scripts run as root.
 
 ## Add a site
 
@@ -29,7 +29,7 @@ The examples below use `example.com`. Replace it with the site name everywhere.
 ### 1. Create the deploy user and directory
 
 ```bash
-sudo /opt/site-deploy/scripts/site-setup.sh example.com --ssh-host <host>
+sudo /opt/site-hosting/scripts/site-setup.sh example.com --ssh-host <host>
 ```
 
 `--ssh-host` is the name GitHub connects to, the same value you'll put in `SSH_HOST`. It defaults to the site name. The script:
@@ -55,7 +55,7 @@ In the site repo, open **Settings → Environments → New environment**, name i
 
 The site's deploy key belongs in this secret and nowhere else: not in your `~/.ssh`, and not in any other GitHub setting. It is separate from the key you use to push to GitHub and from your own login to the server.
 
-A private repo calling this public workflow needs the default **Settings → Actions → General** setting, which allows all actions and reusable workflows. If you've restricted it, allow `iva2k/site-deploy`.
+A private repo calling this public workflow needs the default **Settings → Actions → General** setting, which allows all actions and reusable workflows. If you've restricted it, allow `iva2k/site-hosting`.
 
 ### 3. Add the workflow and vhost conf to the site repo
 
@@ -70,7 +70,7 @@ Push to `main`. The Deploy run uploads the site and warns that the vhost conf is
 ### 5. Install the vhost conf
 
 ```bash
-sudo /opt/site-deploy/scripts/site-apply-conf.sh example.com
+sudo /opt/site-hosting/scripts/site-apply-conf.sh example.com
 ```
 
 The script:
@@ -83,7 +83,7 @@ The script:
 
 ### 6. Route the site in Traefik
 
-Route `example.com` and `www.example.com` to `http://127.0.0.1:8080`.
+Route `example.com` and `www.example.com` to `http://127.0.0.1:8080`: add the domain to `apache.domains` in the edge config and deploy it with [`edge/deploy.py`](../edge/README.md). Its certificate comes from the domain's `tls_mode`.
 
 ## Change a vhost conf
 
@@ -92,7 +92,7 @@ Edit the conf in the site repo and push. The deploy run warns **Vhost conf not a
 ## Rotate a deploy key
 
 ```bash
-sudo /opt/site-deploy/scripts/site-setup.sh example.com --ssh-host <host> --new-key
+sudo /opt/site-hosting/scripts/site-setup.sh example.com --ssh-host <host> --new-key
 ```
 
 This replaces the user's authorized keys with a new key. Put the new private key in `SSH_KEY`.

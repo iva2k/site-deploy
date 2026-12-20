@@ -59,7 +59,7 @@ services:
       # rendered by deploy.py based on the `tls_mode` in your config:
       #   - http-01            (default)  HTTP challenge on :80, per-host certs
       #   - dns-01-wildcard               DNS challenge via your DNS provider, wildcard certs
-      # See lan-edge/README.md "TLS / Let's Encrypt" for provider setup.
+      # See edge/README.md "TLS / Let's Encrypt" for provider setup.
       - "--certificatesresolvers.le.acme.email=${ACME_EMAIL:?set ACME_EMAIL in .env}"
       - "--certificatesresolvers.le.acme.storage=/letsencrypt/acme.json"
       # __ACME_CHALLENGE__

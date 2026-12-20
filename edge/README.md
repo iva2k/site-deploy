@@ -34,9 +34,9 @@ Each LAN target listens on plain HTTP at `:8080`. Traefik terminates TLS at the 
 Run the helper from your workstation; it interviews you for the site-specific values, renders a patched copy of these files in memory, and pushes them to the edge host over SSH:
 
 ```bash
-python lan-edge/deploy.py user@edge-host
+python edge/deploy.py user@edge-host
 # or, if your ~/.ssh/config has a host alias:
-python lan-edge/deploy.py edge-host
+python edge/deploy.py edge-host
 ```
 
 Useful flags:
@@ -50,6 +50,9 @@ Useful flags:
 | `--no-logs`              | Bring up the stack but don't tail Traefik logs.                               |
 | `--no-multiplex`         | Disable SSH connection multiplexing (one auth prompt per ssh command).        |
 | `--force-multiplex`      | Force multiplexing even when auto-disabled (Windows native OpenSSH).          |
+| `--config <file>`        | Instance config (answers the interview). Default: `config.yaml` next to `deploy.py`. |
+| `--env-file <file>`      | Local `.env` with provider secrets, merged into the pushed `.env`. Default: `.env` next to `deploy.py`. |
+| `--render-only <dir>`    | Write the rendered `docker-compose.yml` and `dynamic/routes.yml` into `<dir>` and stop: no SSH. Diff them against the server before a deploy. |
 
 ### Tooling discovery
 
@@ -84,14 +87,14 @@ Every remote file a deploy overwrites, with or without `--reuse`, is backed up f
 To re-deploy preserving the on-server `.env` and `routes.yml` (e.g. just to push an updated `docker-compose.yml` or restart the stack), use `--reuse`:
 
 ```bash
-python lan-edge/deploy.py user@edge-host --reuse
+python edge/deploy.py user@edge-host --reuse
 ```
 
-`--reuse` renders the cert resolvers in `docker-compose.yml` from the local `config.yaml`, so run it from the checkout that holds the config of the last deploy. Without that file it renders only the HTTP-01 resolver, and every DNS-01 domain on the server stops renewing. A local `lan-edge/.env` replaces the remote one in this mode, so it must also set `ACME_EMAIL`.
+`--reuse` renders the cert resolvers in `docker-compose.yml` from the local `config.yaml`, so run it from the checkout that holds the config of the last deploy. Without that file it renders only the HTTP-01 resolver, and every DNS-01 domain on the server stops renewing. A local `edge/.env` replaces the remote one in this mode, so it must also set `ACME_EMAIL`.
 
 ### Option B - Manual setup on the edge host
 
-1. Copy this directory to the host (e.g. `scp -r lan-edge/ user@edge-host:~/blondie-edge`).
+1. Copy this directory to the host (e.g. `scp -r edge/ user@edge-host:~/blondie-edge`).
 2. Copy `.env.example` to `.env` and set `ACME_EMAIL`.
 3. Edit [`dynamic/routes.yml`](dynamic/routes.yml):
    * Replace `dev1.example.com` / `prod1.example.com` with your real `Host(...)` rules.
@@ -145,8 +148,8 @@ Apache continues to own `:80` / `:443` and serves `example.com`. Add one Apache 
 2. Drop the example vhost configs into Apache (rename and edit hostnames + target URLs):
 
    ```bash
-   sudo cp lan-edge/apache/dev1.example.com.conf  /etc/apache2/sites-available/dev1.<your-domain>.conf
-   sudo cp lan-edge/apache/prod1.example.com.conf /etc/apache2/sites-available/prod1.<your-domain>.conf
+   sudo cp edge/apache/dev1.example.com.conf  /etc/apache2/sites-available/dev1.<your-domain>.conf
+   sudo cp edge/apache/prod1.example.com.conf /etc/apache2/sites-available/prod1.<your-domain>.conf
    sudo $EDITOR /etc/apache2/sites-available/dev1.<your-domain>.conf
    sudo $EDITOR /etc/apache2/sites-available/prod1.<your-domain>.conf
    sudo a2ensite dev1.<your-domain>.conf prod1.<your-domain>.conf
@@ -366,17 +369,17 @@ The stored certs survive, and Traefik renews only those that are due. Use `--for
 
 4. **Add the provider env vars to `.env`.** Two equally good options:
 
-   **(a) Local file at `lan-edge/.env` (recommended).** `deploy.py` auto-merges `lan-edge/.env` into the rendered `.env` it pushes to the remote, so secrets you put there ride along with every deploy:
+   **(a) Local file at `edge/.env` (recommended).** `deploy.py` auto-merges `edge/.env` into the rendered `.env` it pushes to the remote, so secrets you put there ride along with every deploy:
 
    ```bash
-   cat >> lan-edge/.env <<'EOF'
+   cat >> edge/.env <<'EOF'
    CLOUDFLARE_DNS_API_TOKEN=your_token_here
    EOF
-   chmod 600 lan-edge/.env
-   ./lan-edge/deploy.py user@edge-host    # auto-detects config.yaml, merges local .env
+   chmod 600 edge/.env
+   ./edge/deploy.py user@edge-host    # auto-detects config.yaml, merges local .env
    ```
 
-   `lan-edge/.env` is gitignored, so secrets stay on your machine. Anything you define there overrides the rendered `ACME_EMAIL` / `TRAEFIK_DASHBOARD_AUTH=` defaults; everything else (DNS provider tokens, anything custom) is appended to the remote `.env`. Works with `--reuse` too - that mode skips the interview but still pushes `lan-edge/.env` verbatim so you can rotate secrets without redoing routing.
+   `edge/.env` is gitignored, so secrets stay on your machine. Anything you define there overrides the rendered `ACME_EMAIL` / `TRAEFIK_DASHBOARD_AUTH=` defaults; everything else (DNS provider tokens, anything custom) is appended to the remote `.env`. Works with `--reuse` too - that mode skips the interview but still pushes `edge/.env` verbatim so you can rotate secrets without redoing routing.
 
    **(b) Edit on the remote directly.** If you'd rather keep secrets only on the server:
 
@@ -414,7 +417,7 @@ lego's `dynadot` provider (lego v5.1+, so Traefik 3.7.10+) adds the `_acme-chall
 
 1. **Get a key.** Dynadot → Tools → API (unlock the account from that page first). The production key is `DYNADOT_API_KEY`; the secret key, which signs REST API requests, is `DYNADOT_API_SECRET`. If Dynadot lets you create a second key with permissions limited to DNS commands, use that one here: an account key can change nameservers and registrations of every domain in the account. An IP allowlist only helps if the edge host's public address is stable.
 
-2. **Set the domain's provider** in `lan-edge/config.yaml`:
+2. **Set the domain's provider** in `edge/config.yaml`:
 
    ```yaml
    apache:
@@ -425,17 +428,17 @@ lego's `dynadot` provider (lego v5.1+, so Traefik 3.7.10+) adds the `_acme-chall
          sans: [www.example.com]
    ```
 
-3. **Add the env vars to `lan-edge/.env`:**
+3. **Add the env vars to `edge/.env`:**
 
    ```bash
-   cat >> lan-edge/.env <<'EOF'
+   cat >> edge/.env <<'EOF'
    DYNADOT_API_KEY=your_key
    DYNADOT_API_SECRET=your_secret
    DYNADOT_TTL=300
    DYNADOT_PROPAGATION_TIMEOUT=600
    DYNADOT_POLLING_INTERVAL=10
    EOF
-   chmod 600 lan-edge/.env
+   chmod 600 edge/.env
    ```
 
    Dynadot DNS has one TTL per zone, so set `DYNADOT_TTL` to the zone's TTL (lego's default is 120) and a renewal leaves the zone's TTL alone. lego's default propagation timeout is 60 seconds; 600 leaves room for a slow update. The polling interval is how often lego asks the zone's nameservers whether the record is there yet (DNS queries, not API calls); 10 seconds instead of the default 2 is plenty within a 10-minute window.
@@ -467,7 +470,7 @@ Namecheap's API is gated behind eligibility + IP whitelisting, which makes it th
 
 4. **Whitelist your edge host's public IP.** Same page, **Whitelisted IPs** section → **Edit** → add the public IP your edge host presents to the internet (the same IP your DNS A records resolve to). Namecheap rejects API calls from any other IP with `Invalid request IP`. If your edge host's public IP is dynamic, you'll need to update this list every time it changes (or use a script that calls Namecheap's "Set IP" API endpoint).
 
-5. **Set deploy.py config.** In `lan-edge/config.yaml`:
+5. **Set deploy.py config.** In `edge/config.yaml`:
 
    ```yaml
    acme:
@@ -486,15 +489,15 @@ Namecheap's API is gated behind eligibility + IP whitelisting, which makes it th
          sans: [www.example.com]
    ```
 
-6. **Set the env vars in `lan-edge/.env` (gets pushed automatically):**
+6. **Set the env vars in `edge/.env` (gets pushed automatically):**
 
    ```bash
-   cat >> lan-edge/.env <<'EOF'
+   cat >> edge/.env <<'EOF'
    NAMECHEAP_API_USER=your_namecheap_username
    NAMECHEAP_API_KEY=your_api_key_here
    EOF
-   chmod 600 lan-edge/.env
-   ./lan-edge/deploy.py user@edge-host
+   chmod 600 edge/.env
+   ./edge/deploy.py user@edge-host
    # Watch the cert come in:
    ssh user@edge-host 'cd ~/blondie-edge && docker compose logs -f traefik' | grep -i acme
    ```
@@ -513,7 +516,7 @@ ZoneEdit's DNS-01 uses the same Dynamic DNS auth token that drives their dyndns 
 
    The token is **per-account**, not per-domain - one token covers every zone in your account.
 
-4. **Set deploy.py config.** In `lan-edge/config.yaml`:
+4. **Set deploy.py config.** In `edge/config.yaml`:
 
    ```yaml
    acme:
@@ -532,16 +535,16 @@ ZoneEdit's DNS-01 uses the same Dynamic DNS auth token that drives their dyndns 
          sans: [www.example.com]
    ```
 
-5. **Set the env vars in `lan-edge/.env` (gets pushed automatically):**
+5. **Set the env vars in `edge/.env` (gets pushed automatically):**
 
    ```bash
-   cat >> lan-edge/.env <<'EOF'
+   cat >> edge/.env <<'EOF'
    ZONEEDIT_USER=your_zoneedit_username
    ZONEEDIT_AUTH_TOKEN=your_auth_token
    LEGO_DISABLE_CNAME_SUPPORT=true
    EOF
-   chmod 600 lan-edge/.env
-   ./lan-edge/deploy.py user@edge-host
+   chmod 600 edge/.env
+   ./edge/deploy.py user@edge-host
    # Watch the cert come in:
    ssh user@edge-host 'cd ~/blondie-edge && docker compose logs -f traefik' | grep -i acme
    ```
@@ -704,7 +707,7 @@ Don't do this casually with the production LE caServer - it counts toward the 50
   docker compose up -d --force-recreate traefik
   ```
 
-  Add the same line to the local `lan-edge/.env`, because the next deploy overwrites the remote file.
+  Add the same line to the local `edge/.env`, because the next deploy overwrites the remote file.
 
 * **TXT record never appears (`dig` returns empty during challenge)** - ZoneEdit DNS API has a multi-minute publishing delay on shared infra. Symptoms: lego logs `Cannot find TXT record` after the 120s `delaybeforechecks` window. Two fixes:
 
@@ -812,7 +815,7 @@ apache:
 Run with the config (or just drop it next to deploy.py and it'll auto-load):
 
 ```bash
-./lan-edge/deploy.py user@edge-host --config lan-edge/config.yaml
+./edge/deploy.py user@edge-host --config edge/config.yaml
 ```
 
 ### Mixing TLS modes / DNS providers per domain
@@ -825,7 +828,7 @@ deploy.py:
 * splits the apache catch-all router into one router per resolver group, each with its own narrowed `HostRegexp` matching only that group's domains
 * names the resolvers' on-disk acme stores `acme-<resolver>.json` so per-provider caches don't collide
 
-Add each provider's API env vars to `lan-edge/.env` on the remote (Cloudflare's `CLOUDFLARE_DNS_API_TOKEN` and Namecheap's `NAMECHEAP_API_KEY` peacefully coexist - lego only uses each provider's vars when the matching resolver runs).
+Add each provider's API env vars to `edge/.env` on the remote (Cloudflare's `CLOUDFLARE_DNS_API_TOKEN` and Namecheap's `NAMECHEAP_API_KEY` peacefully coexist - lego only uses each provider's vars when the matching resolver runs).
 
 Any field absent from the config still falls back to the interactive prompt. With `--config` the y/N "Push to ..." confirmation is skipped (good for CI / scripted re-deploys); the rendered files are still printed for the log.
 
