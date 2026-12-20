@@ -345,7 +345,7 @@ The stored certs survive, and Traefik renews only those that are due. Use `--for
 
 ### Switching to DNS-01 wildcard
 
-1. **Pick a supported DNS provider.** Lego's full list: <https://go-acme.github.io/lego/dns/>. Common ones: `cloudflare`, `route53`, `digitalocean`, `desec`, `hetzner`, `namecheap`, `googlecloud`, `vultr`, `gandiv5`, `ovh`. Each reads its credentials from specific env vars.
+1. **Pick a supported DNS provider.** Lego's full list: <https://go-acme.github.io/lego/dns/>. Common ones: `cloudflare`, `route53`, `digitalocean`, `desec`, `hetzner`, `namecheap`, `googlecloud`, `vultr`, `gandiv5`, `ovh`, `zoneedit`, `dynadot`. Each reads its credentials from specific env vars.
 
 2. **Get an API token from the provider.** It needs Edit / Update permissions on the DNS zone for your domain. Examples:
 
@@ -358,8 +358,9 @@ The stored certs survive, and Traefik renews only those that are due. Use `--for
    | Hetzner DNS    | `HETZNER_API_KEY`                                                                | <https://dns.hetzner.com/settings/api-token>             |
    | Namecheap      | `NAMECHEAP_API_USER`, `NAMECHEAP_API_KEY` (+ caller IP whitelisting)             | <https://ap.www.namecheap.com/settings/tools/apiaccess/> |
    | ZoneEdit       | `ZONEEDIT_USER`, `ZONEEDIT_AUTH_TOKEN`                                           | ZoneEdit dashboard → DNS Settings → "Dynamic DNS" tab    |
+   | Dynadot        | `DYNADOT_API_KEY`, `DYNADOT_API_SECRET`                                          | Dynadot → Tools → API                                    |
 
-   **Minimum Traefik version: v3.5.1** (for ZoneEdit specifically; older providers in the table work everywhere). Traefik bundles lego at build time, and ZoneEdit was added in lego v4.25 - first pulled into Traefik at v3.5.1. Older images fail at startup with `unrecognized DNS provider: zoneedit`. The default `image: traefik:v3.6` in [`docker-compose.yml`](docker-compose.yml) is safely past this; bumping to a newer 3.x release is a no-op for config / acme.json.
+   **Minimum Traefik version** depends on the provider, because Traefik bundles lego at build time. ZoneEdit was added in lego v4.25 (Traefik v3.5.1 and newer). Dynadot was added in lego v5.1 (Traefik 3.7.10 and newer, which ship lego v5). Older images fail at startup with `unrecognized DNS provider: <name>`. [`docker-compose.yml`](docker-compose.yml) pins `traefik:v3.8.3` (lego v5.10.3); Traefik 3.6 and older get no security fixes. A version bump keeps `acme.json`, but read Traefik's [migration notes](https://doc.traefik.io/traefik/migrate/v3/) first.
 
 3. **Set `tls_mode: dns-01-wildcard`** plus `dns_provider:` in your config (or answer them at the interview). Re-run `deploy.py` - it'll render the right `dnschallenge` flags into `docker-compose.yml` and the `*.<domain>` SANs into `routes.yml`.
 
@@ -406,6 +407,47 @@ The stored certs survive, and Traefik renews only those that are due. Use `--for
    A wildcard A record needs no flag. The flag applies to every DNS-01 domain in the deploy, so leave it out if you delegate `_acme-challenge` to another zone by CNAME on purpose.
 
 6. **Verify** with the `curl -kvI` command above. The first request after switching modes triggers an ACME challenge (DNS provisioning takes ~60–120s for DNS to propagate); subsequent requests use the cached wildcard cert instantly.
+
+### Provider walkthrough: Dynadot
+
+lego's `dynadot` provider (lego v5.1+, so Traefik 3.7.10+) adds the `_acme-challenge` TXT record through Dynadot's REST API and deletes it after validation.
+
+1. **Get a key.** Dynadot → Tools → API (unlock the account from that page first). The production key is `DYNADOT_API_KEY`; the secret key, which signs REST API requests, is `DYNADOT_API_SECRET`. If Dynadot lets you create a second key with permissions limited to DNS commands, use that one here: an account key can change nameservers and registrations of every domain in the account. An IP allowlist only helps if the edge host's public address is stable.
+
+2. **Set the domain's provider** in `lan-edge/config.yaml`:
+
+   ```yaml
+   apache:
+     domains:
+       - main: example.com
+         tls_mode: dns-01-wildcard
+         dns_provider: dynadot
+         sans: [www.example.com]
+   ```
+
+3. **Add the env vars to `lan-edge/.env`:**
+
+   ```bash
+   cat >> lan-edge/.env <<'EOF'
+   DYNADOT_API_KEY=your_key
+   DYNADOT_API_SECRET=your_secret
+   DYNADOT_TTL=300
+   DYNADOT_PROPAGATION_TIMEOUT=600
+   EOF
+   chmod 600 lan-edge/.env
+   ```
+
+   Dynadot DNS has one TTL per zone, so set `DYNADOT_TTL` to the zone's TTL (lego's default is 120) and a renewal leaves the zone's TTL alone. lego's default propagation timeout is 60 seconds; 600 leaves room for a slow update.
+
+4. **Whole-zone tools must wait.** A tool that rewrites the whole zone (Dynadot's `set_dns2`, or a DNS manager built on it) deletes the challenge if it runs during a renewal. admin-linux's DNS manager refuses to write a zone that holds an `_acme-challenge` TXT record, and shows one as a note in `dns diff`.
+
+5. **Test with Let's Encrypt staging before deploying.** Changing a domain's provider gives it a new resolver (`le-dns-dynadot`) and a new store (`acme-le-dns-dynadot.json`), so Traefik asks production Let's Encrypt for a certificate right after the deploy. Prove the key and the API first with a standalone lego on the edge host, with the two key variables in a mode-600 env file:
+
+   ```bash
+   docker run --rm --env-file ~/lego-test.env -v ~/lego-test:/data goacme/lego:v5.10.3 \
+     run --server letsencrypt-staging --email you@example.com --accept-tos --dns dynadot --path /data \
+     -d example.com -d '*.example.com'
+   ```
 
 ### Provider walkthrough: Namecheap
 
@@ -679,7 +721,7 @@ Don't do this casually with the production LE caServer - it counts toward the 50
 
 #### `unrecognized DNS provider: <name>` at startup
 
-Lego (Traefik's ACME library) only knows the providers in <https://go-acme.github.io/lego/dns/>. Any other value of `dns_provider:` produces this error and the resolver fails to start. Common gotcha: `zoneedit` needs Traefik v3.5.1 or newer - see step 2 of [Switching to DNS-01 wildcard](#switching-to-dns-01-wildcard).
+Lego (Traefik's ACME library) only knows the providers in <https://go-acme.github.io/lego/dns/>. Any other value of `dns_provider:` produces this error and the resolver fails to start. Common gotchas: `zoneedit` needs Traefik v3.5.1 or newer, and `dynadot` needs Traefik 3.7.10 or newer - see step 2 of [Switching to DNS-01 wildcard](#switching-to-dns-01-wildcard).
 
 #### Stale `acme.json` from a pre-multi-resolver deploy
 

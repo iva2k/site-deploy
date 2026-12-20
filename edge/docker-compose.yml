@@ -16,7 +16,10 @@
 
 services:
   traefik:
-    image: traefik:v3.6
+    # Pinned to a patch release: a version change is a deliberate edit, after reading
+    # https://doc.traefik.io/traefik/migrate/v3/. 3.8.3 bundles lego v5.10.3; the
+    # dynadot DNS provider needs lego v5.1 or newer. 3.6 and older get no security fixes.
+    image: traefik:v3.8.3
     restart: unless-stopped
 
     # Host networking: Traefik binds the host's :80 / :443 directly (no

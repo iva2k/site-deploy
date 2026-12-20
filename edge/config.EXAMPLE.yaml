@@ -53,7 +53,7 @@ acme:
   # Required when tls_mode == dns-01-wildcard. Lego provider name -
   # see https://go-acme.github.io/lego/dns/ for the full list. Common
   # choices: cloudflare, route53, digitalocean, desec, hetzner,
-  # namecheap, googlecloud, vultr, gandiv5, ovh.
+  # namecheap, googlecloud, vultr, gandiv5, ovh, zoneedit, dynadot.
   #
   # Each provider reads its credentials from specific env vars; e.g.
   # cloudflare wants CLOUDFLARE_DNS_API_TOKEN, route53 wants
