@@ -11,6 +11,7 @@ Shared deployment for static sites that Apache serves from one server, published
 | [`scripts/site-apply-conf.sh`](scripts/site-apply-conf.sh) | Server: installs a site's vhost conf after you've reviewed it |
 | [`examples/deploy.yml`](examples/deploy.yml) | Caller workflow to copy into a site repo |
 | [`examples/example.com.conf`](examples/example.com.conf) | Starting point for a site's vhost conf |
+| [`examples/AGENTS.md`](examples/AGENTS.md) | Instructions for coding agents, copied unchanged into every site repo |
 | [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site, key rotation, troubleshooting |
 
 ## How it fits together

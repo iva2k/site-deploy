@@ -61,6 +61,7 @@ A private repo calling this public workflow needs the default **Settings → Act
 
 - Copy [`examples/deploy.yml`](../examples/deploy.yml) to `.github/workflows/deploy.yml` and set `deploy_path` and `vhost_conf`.
 - Add the vhost conf as `example.com.conf` at the repo root. Start from [`examples/example.com.conf`](../examples/example.com.conf).
+- Copy [`examples/AGENTS.md`](../examples/AGENTS.md) unchanged to the site root, and add a `CLAUDE.md` next to it holding just `@AGENTS.md`. Put the site's own values in its README.
 
 ### 4. Deploy
 
