@@ -433,11 +433,12 @@ lego's `dynadot` provider (lego v5.1+, so Traefik 3.7.10+) adds the `_acme-chall
    DYNADOT_API_SECRET=your_secret
    DYNADOT_TTL=300
    DYNADOT_PROPAGATION_TIMEOUT=600
+   DYNADOT_POLLING_INTERVAL=10
    EOF
    chmod 600 lan-edge/.env
    ```
 
-   Dynadot DNS has one TTL per zone, so set `DYNADOT_TTL` to the zone's TTL (lego's default is 120) and a renewal leaves the zone's TTL alone. lego's default propagation timeout is 60 seconds; 600 leaves room for a slow update.
+   Dynadot DNS has one TTL per zone, so set `DYNADOT_TTL` to the zone's TTL (lego's default is 120) and a renewal leaves the zone's TTL alone. lego's default propagation timeout is 60 seconds; 600 leaves room for a slow update. The polling interval is how often lego asks the zone's nameservers whether the record is there yet (DNS queries, not API calls); 10 seconds instead of the default 2 is plenty within a 10-minute window.
 
 4. **Whole-zone tools must wait.** A tool that rewrites the whole zone (Dynadot's `set_dns2`, or a DNS manager built on it) deletes the challenge if it runs during a renewal. admin-linux's DNS manager refuses to write a zone that holds an `_acme-challenge` TXT record, and shows one as a note in `dns diff`.
 
