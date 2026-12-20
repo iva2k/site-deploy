@@ -26,6 +26,23 @@ elaborate deploy: don't apply this file there, and don't move it onto site-deplo
   live file, service, DNS record or route.
 - Use LF line endings. Files are copied to Linux as they are.
 
+### Commit Messages
+
+A commit message is one imperative line that opens with the reference of every
+task whose work it carries: `[#NNN] Brief summary`, or `[#NNN] [#MMM] Brief summary`
+for several tasks. The reference leads the line; a summary that ends in its task
+reference breaks this rule. Task ids the commit itself adds to the backlog
+are exempt: a commit that files new tasks cites their ids anywhere in its line or
+not at all. A commit that carries no existing task's work, such as a review or a
+fix that belongs to no task, opens with its summary.
+
+* `[#2342] Guard Playwright navigation against transient socket exhaustion`
+* `[#2253] [#2259] Complete live fix/store and recheck reporting`
+* `File the backlog review-state sprint [#2302]-[#2313]` - new tasks
+
+The chat block carries this one line. An agent that commits directly adds the
+trailers its own harness requires below it, but default mode is no trailer.
+
 ## Layout
 
 - **Site root:** the repo root, or the folder given as `source:` in the deploy workflow (for example `web/`). This
