@@ -8,7 +8,7 @@
 This repo is (or contains) a static website deployed with [iva2k/site-hosting](https://github.com/iva2k/site-hosting):
 GitHub Actions upload it to its server, where Apache serves it on `127.0.0.1:8080` behind site-hosting's edge
 (Traefik), which terminates TLS. The site's own values (domains, deploy user, what is deployed, anything unusual) are in
-the **README.md next to this file**; open work is in `TODO.md` if there is one. How the server is run is in
+the **README.md next to this file**; work is tracked in `TASKS.md` ([Backlog](#backlog-tasksmd-and-changelogmd)). How the server is run is in
 [This server](#this-server) below. Read all three before changing anything.
 
 ## Rules
@@ -45,6 +45,71 @@ fix that belongs to no task, opens with its summary.
 
 The chat block carries this one line. An agent that commits directly adds the
 trailers its own harness requires below it, but default mode is no trailer.
+
+## Backlog: TASKS.md and CHANGELOG.md
+
+Work is tracked in plain Markdown files with one task per line and sprints as headers, a format that backlog tools
+can read and write and that people edit by hand. Keep to it exactly: a tool parses every line.
+
+- **Files:** `TASKS.md` (open work and finished sprints awaiting archive), `DONE_TASKS.md` (archived sprints,
+  verbatim) and `CHANGELOG.md` (one line per archived task). They sit at the repo root; in a repo that holds more than
+  this site (the site root is a subfolder), they sit in the site root, next to this file. `README.md` holds how
+  things work, never open work.
+- **`TASKS.md` layout:** the title, the `Status:` legend, `## Done` (finished sprints) and `## Todo` (open
+  sprints), ending with the `_next_id` marker row:
+
+  ```markdown
+  # Tasks
+
+  Status: id | priority | title #### description | blocked_by
+
+  ## Done
+
+  ### [Sprint3 2026-1220] [REVIEWED 2026-1221 <reviewer>] Title of a finished sprint
+
+  * [x] 007 | P2 | [FEATURE] What was built. #### Details. RESULT 2026-1220: what was done and how it was checked. |
+
+  ## Todo
+
+  ### [Sprint4 2026-1221] [TO_REVIEW 009] Title of a sprint in progress
+
+  Preamble: the context, evidence and decisions its tasks share.
+
+  * [x] 009 | P1 | [BUG] A finished task. #### ... RESULT 2026-1221: ... |
+  * [ ] 010 | P2 | [OPS] An open task. #### What to do and how to check it. | 009
+
+  ### [Sprint] Title of a sprint not started yet
+
+  * [ ] 011 | P3 | [HUMAN] An action or decision for the user. #### ... |
+
+  ### [Parked]
+
+  * [ ] 012 | P5 | [IDEA] An idea kept for later. #### ... |
+
+  * [ ] 013 | P5 | _next_id: duplicate this line for a new task and bump this id |
+  ```
+
+- **Task row:** one line: `* [ ] <id> | P<1-5> | [TAG] ... Title. #### details | <blocked_by ids>`. The checkbox is
+  `[x]` once done. IDs are three-digit numbers and never reused; take the `_next_id` row's ID for a new task and bump
+  that row, which stays the last row of `## Todo`. P1 is the most urgent. Leading tags say the kind: `[FEATURE]`,
+  `[BUG]`, `[OPS]` (server work), `[DOCS]`, `[DESIGN]` (a decision with options), `[HUMAN]` (only the user can do it:
+  an account, a payment, a secret, a sign-in), `[IDEA]`. Everything after ` #### ` is the details, still on the
+  same line: write line breaks as ` / `. `blocked_by` lists the IDs that must be done first, comma-separated. Refer to
+  a task as `[#012]`.
+- **Sprints:** each level-3 header is a sprint, and the rows under it are its tasks. `[Sprint]` is a sprint not
+  started; when its first task starts, it becomes `[Sprint<N> <YYYY-MMDD>]` with the next number and today's date.
+  A paragraph under the header is its preamble. Headers without a sprint tag, such as `### [Parked]` and
+  `### [Declined]`, only group rows and are never archived.
+- **Review state:** finishing a task sets `[TO_REVIEW <id>]` right after the sprint tag (replacing any other review
+  tag). When the user has reviewed the finished work, the tag becomes `[REVIEWED <YYYY-MMDD> <reviewer>]`, with the
+  user's name or the reviewing model's id. A sprint moves under `## Done` once every task in it is done and it is
+  reviewed.
+- **Finishing a task:** tick it, append `RESULT <YYYY-MMDD>: ...` to its details (what changed, how it was checked,
+  what the user still has to run), and set the sprint's review tag.
+- **Archiving** (when the user asks): move a reviewed sprint from `## Done` to `DONE_TASKS.md` verbatim, and add to
+  the top of `CHANGELOG.md` its header line without review tags as `## [Sprint<N> <YYYY-MMDD>] Title`, then one
+  `* [#id] Title` line per task (the title without tags or details). `DONE_TASKS.md` starts with `# Done Tasks`, the
+  same `Status:` line and one `## Done` section; `CHANGELOG.md` starts with `# Changelog`.
 
 ## Layout
 
