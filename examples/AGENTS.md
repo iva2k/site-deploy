@@ -76,6 +76,7 @@ can read and write and that people edit by hand. Keep to it exactly: a tool pars
   Preamble: the context, evidence and decisions its tasks share.
 
   * [x] 009 | P1 | [BUG] A finished task. #### ... RESULT 2026-1221: ... |
+
   * [ ] 010 | P2 | [OPS] An open task. #### What to do and how to check it. | 009
 
   ### [Sprint] Title of a sprint not started yet
@@ -96,6 +97,9 @@ can read and write and that people edit by hand. Keep to it exactly: a tool pars
   an account, a payment, a secret, a sign-in), `[IDEA]`. Everything after ` #### ` is the details, still on the
   same line: write line breaks as ` / `. `blocked_by` lists the IDs that must be done first, comma-separated. Refer to
   a task as `[#012]`.
+- **Spacing:** one blank line between task rows, between changelog lines, and before and after every header and
+  preamble paragraph, and never two in a row. A row wraps to several lines on screen; the blank line keeps rows
+  apart for a reader, and Markdown renders it the same.
 - **Sprints:** each level-3 header is a sprint, and the rows under it are its tasks. `[Sprint]` is a sprint not
   started; when its first task starts, it becomes `[Sprint<N> <YYYY-MMDD>]` with the next number and today's date.
   A paragraph under the header is its preamble. Headers without a sprint tag, such as `### [Parked]` and
