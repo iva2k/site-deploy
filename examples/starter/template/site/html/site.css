@@ -1,0 +1,150 @@
+/* {{site_name}}: one stylesheet, system fonts, no third-party requests.
+   Colours are variables: change them here, and the dark scheme below. */
+
+:root {
+  --bg: #ffffff;
+  --bg-alt: #f4f5f7;
+  --text: #1c1f24;
+  --muted: #5b6270;
+  --accent: #2456d6;
+  --accent-text: #ffffff;
+  --line: #e2e5ea;
+  --width: 64rem;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121418;
+    --bg-alt: #1a1d23;
+    --text: #e8eaee;
+    --muted: #a3aab6;
+    --accent: #6f95ff;
+    --accent-text: #0c0e12;
+    --line: #2a2e36;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 1.0625rem/1.6 var(--font);
+}
+
+/* A band runs edge to edge; its content stays within --width. */
+.band {
+  padding: 3rem max(1.25rem, calc((100% - var(--width)) / 2));
+}
+
+.alt {
+  background: var(--bg-alt);
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--text);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+nav {
+  display: flex;
+  gap: 1.25rem;
+}
+
+nav a {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+nav a:hover,
+nav a:focus-visible {
+  color: var(--text);
+}
+
+.copy {
+  max-width: 42rem;
+}
+
+h1,
+h2 {
+  line-height: 1.2;
+  margin: 0 0 0.75rem;
+}
+
+h1 {
+  font-size: clamp(2rem, 5vw, 3rem);
+}
+
+h2 {
+  font-size: 1.5rem;
+}
+
+p {
+  margin: 0 0 1rem;
+}
+
+.hero {
+  padding-top: 5rem;
+  padding-bottom: 5rem;
+}
+
+.hero p {
+  color: var(--muted);
+  font-size: 1.2rem;
+}
+
+.btn {
+  display: inline-block;
+  padding: 0.65rem 1.2rem;
+  border-radius: 0.4rem;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.btn:hover,
+.btn:focus-visible {
+  filter: brightness(1.1);
+}
+
+.lost {
+  min-height: 60vh;
+  padding-top: 5rem;
+}
+
+footer {
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

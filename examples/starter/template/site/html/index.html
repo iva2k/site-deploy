@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{site_name}}</title>
+  <meta name="description" content="{{description}}">
+  <link rel="canonical" href="https://{{canonical}}/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://{{canonical}}/">
+  <meta property="og:title" content="{{site_name}}">
+  <meta property="og:description" content="{{description}}">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body>
+
+  <header class="top band">
+    <a class="brand" href="/" aria-label="{{site_name}} home"><img src="/assets/favicon.svg" width="32" height="32" alt=""> {{site_name}}</a>
+    <nav aria-label="Primary">
+      <a href="#about">About</a>
+      <a href="#contact">Contact</a>
+    </nav>
+  </header>
+
+  <main>
+
+    <section class="hero band">
+      <div class="copy">
+        <h1>{{site_name}}</h1>
+        <p>{{description}}</p>
+        <a class="btn" href="#about">Learn more</a>
+      </div>
+    </section>
+
+    <section id="about" class="band">
+      <div class="copy">
+        <h2>About</h2>
+        <p>Say what this site is for, and who it is for.</p>
+      </div>
+    </section>
+
+    <section id="contact" class="band alt">
+      <div class="copy">
+        <h2>Contact</h2>
+        <p>Say how to reach you.</p>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="band">
+    <p>&copy; {{year}} {{site_name}}</p>
+  </footer>
+
+</body>
+</html>

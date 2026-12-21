@@ -1,0 +1,40 @@
+name: Deploy
+
+# Uploads {{#if in_folder}}{{site_root}}/{{/if}}{{#if at_root}}this repo{{/if}} to /var/www/{{domain}} on the server, with the shared
+# workflow from iva2k/site-hosting (see its README). Setup: the Launch sprint
+# in {{site_path}}TASKS.md.
+
+on:
+  push:
+    branches: [main]
+{{#if in_folder}}
+    paths:
+      - '{{site_root}}/**'
+      - '.github/workflows/deploy.yml'
+{{/if}}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    uses: iva2k/site-hosting/.github/workflows/deploy-rsync.yml@v1
+    with:
+      deploy_path: /var/www/{{domain}}
+{{#if in_folder}}
+      # Only {{site_root}}/ is checked out on the runner; the rest of the repo
+      # never reaches it.
+      source: {{site_root}}
+{{/if}}
+      vhost_conf: {{domain}}.conf
+      # Lands at /var/www/{{domain}}/DEPLOY.json, outside the DocumentRoot.
+      stamp_file: DEPLOY.json
+    # These live in the repo's "production" environment. GitHub still needs
+    # each one named here, or it reaches the workflow as an empty string.
+    secrets:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+      SSH_PORT: ${{ secrets.SSH_PORT }}
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}

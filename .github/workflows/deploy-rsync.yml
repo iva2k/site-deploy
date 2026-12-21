@@ -1,5 +1,5 @@
 # Reusable workflow: upload a site repository to its directory on the server
-# with rsync over SSH. Site repos call it; see examples/deploy.yml.
+# with rsync over SSH. Site repos call it; see examples/starter/.
 #
 # The server side is prepared by scripts/site-setup.sh: one deploy user per
 # site, with no sudo. So this job never reloads Apache. When a site's vhost

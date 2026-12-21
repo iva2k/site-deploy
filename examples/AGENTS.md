@@ -136,7 +136,7 @@ python -m http.server 8000 --bind 127.0.0.1 --directory html
 **Content** (`html/`, `.htaccess`): push to `main`. The workflow rsyncs the site root to `/var/www/<domain>/` as the
 site's deploy user `deploy-<domain-with-dashes>`, which has no sudo and can write only that site. rsync deletes server
 files that are gone from the repo, except files matched by `exclude`. `.htaccess` takes effect at once, within what the vhost's
-`AllowOverride` permits (`FileInfo Options Indexes Limit` in the example conf).
+`AllowOverride` permits (`None` in the starter's conf, which keeps every rule in the reviewed conf).
 
 **Vhost conf:** a deploy uploads it but Apache does not read it, because whoever controls Apache config controls root.
 After a push that changes it, the run warns **Vhost conf not applied**. The user installs it on the server, reviewing
@@ -163,9 +163,9 @@ server has a parking vhost. So the vhost goes live before DNS points at the serv
 
 ## site-hosting: workflow, server scripts, edge
 
-- Server setup, adding a site, key rotation and troubleshooting: `docs/server-setup.md`. Templates for a new site:
-  `examples/` (this file, `deploy.yml`, `example.com.conf`). The edge (Traefik, its certificates and `deploy.py`) is
-  documented in `edge/README.md`, including certificate trouble.
+- Server setup, adding a site, key rotation and troubleshooting: `docs/server-setup.md`. A new site comes from
+  `examples/starter/` (`new-site.py`), which copies this file. The edge (Traefik, its certificates and `deploy.py`)
+  is documented in `edge/README.md`, including certificate trouble.
 - Site repos call the workflow at tag `v1`. To change it, test from a branch on one site first, then move the tag; a
   change that breaks callers gets `v2`. Details are in its README.
 - `/opt/site-hosting` on the server is root-owned and its scripts run as root. Update it only after the user has read
@@ -181,9 +181,9 @@ server has a parking vhost. So the vhost goes live before DNS points at the serv
 
 In this order; each step's details are in the repo that owns it.
 
-1. **Site repo:** site root with `html/`, `<domain>.conf` from `examples/example.com.conf`, the workflow from
-   `examples/deploy.yml`, this file plus `CLAUDE.md`, and a README with the site's values (domains, canonical name,
-   deploy user, deploy path, what is excluded, extra Apache modules).
+1. **Site repo:** `examples/starter/new-site.py` writes it: site root with `html/`, `<domain>.conf`, the workflow,
+   this file plus `CLAUDE.md`, a README with the site's values (domains, canonical name, deploy user, deploy path,
+   what is excluded, Apache modules) and a `TASKS.md` whose Launch sprint is these steps.
 2. **Server** (user): `sudo a2enmod <modules the conf needs>`, then
    `sudo /opt/site-hosting/scripts/site-setup.sh <domain> --ssh-host <host GitHub connects to>`.
 3. **GitHub** (user): `production` environment secrets `SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS` from the
