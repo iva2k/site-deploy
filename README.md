@@ -11,7 +11,7 @@ Shared hosting for static sites that Apache serves from one server behind Traefi
 | [`scripts/site-apply-conf.sh`](scripts/site-apply-conf.sh) | Server: installs a site's vhost conf after you've reviewed it |
 | [`examples/deploy.yml`](examples/deploy.yml) | Caller workflow to copy into a site repo |
 | [`examples/example.com.conf`](examples/example.com.conf) | Starting point for a site's vhost conf |
-| [`examples/AGENTS.md`](examples/AGENTS.md) | Instructions for coding agents, copied unchanged into every site repo |
+| [`examples/AGENTS.md`](examples/AGENTS.md) | Instructions for coding agents in site repos: the shared part above its "This server" marker, which each site repo keeps unchanged and completes with its own server section |
 | [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site, key rotation, troubleshooting |
 | [`edge/`](edge/README.md) | The edge: Traefik with Let's Encrypt (HTTP-01 and DNS-01), routes to Apache and LAN hosts, and `deploy.py`, which renders and pushes it over SSH from an instance config (`--config`, `--env-file`) |
 

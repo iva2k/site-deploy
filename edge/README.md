@@ -443,7 +443,7 @@ lego's `dynadot` provider (lego v5.1+, so Traefik 3.7.10+) adds the `_acme-chall
 
    Dynadot DNS has one TTL per zone, so set `DYNADOT_TTL` to the zone's TTL (lego's default is 120) and a renewal leaves the zone's TTL alone. lego's default propagation timeout is 60 seconds; 600 leaves room for a slow update. The polling interval is how often lego asks the zone's nameservers whether the record is there yet (DNS queries, not API calls); 10 seconds instead of the default 2 is plenty within a 10-minute window.
 
-4. **Whole-zone tools must wait.** A tool that rewrites the whole zone (Dynadot's `set_dns2`, or a DNS manager built on it) deletes the challenge if it runs during a renewal. admin-linux's DNS manager refuses to write a zone that holds an `_acme-challenge` TXT record, and shows one as a note in `dns diff`.
+4. **Whole-zone tools must wait.** A tool that rewrites the whole zone (Dynadot's `set_dns2`, or a DNS manager built on it) deletes the challenge if it runs during a renewal. Make such a tool refuse to write a zone that holds an `_acme-challenge` TXT record, and show one as a note rather than as drift. Dynadot's command API does not list records added through its REST API, which lego uses, so ask the zone's nameservers for `_acme-challenge` as well.
 
 5. **Test with Let's Encrypt staging before deploying.** Changing a domain's provider gives it a new resolver (`le-dns-dynadot`) and a new store (`acme-le-dns-dynadot.json`), so Traefik asks production Let's Encrypt for a certificate right after the deploy. Prove the key and the API first with a standalone lego on the edge host, with the two key variables in a mode-600 env file:
 

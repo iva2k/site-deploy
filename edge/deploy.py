@@ -2008,7 +2008,7 @@ def build_unified_deploy_script(
     add('eval cd "$REMOTE_DIR"')
     for relpath, content in files:
         content_b64 = base64.b64encode(content).decode("ascii")
-        eof = f"BLONDIE_EOF_{secrets.token_hex(8)}"
+        eof = f"EDGE_EOF_{secrets.token_hex(8)}"
         add(f"base64 -d > {shlex.quote(relpath)} <<'{eof}'")
         # base64 output wraps lines automatically; embed verbatim.
         add(content_b64)
