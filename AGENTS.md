@@ -17,3 +17,5 @@ Traefik and its deploy) and the templates site repos copy (`examples/`). The REA
 - `scripts/` run as root on servers: keep them small, reviewed, and passing `shellcheck` (the Lint workflow).
 - Use LF line endings.
 - Commit and push only when the user asks.
+- Work is tracked in `TASKS.md`, `DONE_TASKS.md` and `CHANGELOG.md` at the repo root, in the format and with the rules
+  of [examples/AGENTS.md](examples/AGENTS.md), "Backlog: TASKS.md and CHANGELOG.md".
