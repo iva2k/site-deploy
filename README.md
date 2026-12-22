@@ -8,16 +8,18 @@ Shared hosting for static sites that Apache serves from one server behind Traefi
 | --- | --- |
 | [`.github/workflows/deploy-rsync.yml`](.github/workflows/deploy-rsync.yml) | Reusable workflow that site repos call to deploy |
 | [`scripts/site-setup.sh`](scripts/site-setup.sh) | Server: creates or repairs a site's deploy user, directory and SSH key |
+| [`scripts/site-deploy-gate.sh`](scripts/site-deploy-gate.sh) | Server: each deploy key's forced command, which lets through only the workflow's upload into the site's directory and its vhost check |
 | [`scripts/site-apply-conf.sh`](scripts/site-apply-conf.sh) | Server: installs a site's vhost conf after you've reviewed it |
 | [`examples/starter/`](examples/starter/README.md) | `new-site.py` and its template: a new site repo with its page, vhost conf, deploy workflow, AGENTS.md and a backlog of the launch steps |
 | [`examples/AGENTS.md`](examples/AGENTS.md) | Instructions for coding agents in site repos: the shared part above its "This server" marker, which each site repo keeps unchanged and completes with its own server section |
-| [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site, key rotation, troubleshooting |
+| [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site or a second tree, key rotation, what a deploy key can do, troubleshooting |
 | [`edge/`](edge/README.md) | The edge: Traefik with Let's Encrypt (HTTP-01 and DNS-01), routes to Apache and LAN hosts, and `deploy.py`, which renders and pushes it over SSH from an instance config (`--config`, `--env-file`) |
 
 ## How it fits together
 
 - **One deploy user per site.** Each site has its own user, such as `deploy-example-com`. It has no sudo and isn't in the `www-data` group. The site's directory `/var/www/example.com` belongs to that user with group `www-data` and mode `2750`. Apache reads it through the group, and other sites' deploy users can't read it at all. A leaked key from one site's repo can change only that site.
 - **A deploy is an rsync.** The site repo is copied into its directory. Nothing runs as root.
+- **A deploy key can only upload.** Its forced command, `site-deploy-gate.sh`, lets through an rsync upload into the site's directory, through rsync's restricted wrapper `rrsync`, and the workflow's vhost check. It refuses and logs anything else, such as a shell.
 - **Vhost confs are reviewed, not deployed.** Anyone who can edit a vhost conf can run commands as root (through piped logs, for example). So Apache doesn't read confs from the deployed tree. An admin reviews each change and installs a root-owned copy with `site-apply-conf.sh`. Until then, every deploy shows a warning that the conf isn't applied. Content and `.htaccess` changes take effect immediately.
 - **Nothing server-specific lives here.** Host names, users, keys and paths all come from the calling repo.
 

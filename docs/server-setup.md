@@ -22,6 +22,15 @@ sudo git clone https://github.com/iva2k/site-hosting.git /opt/site-hosting
 
 Update it later with `sudo git -C /opt/site-hosting pull`. Keep the clone root-owned, because the scripts run as root.
 
+### 3. rsync and rrsync
+
+Deploys need rsync on the server, and each deploy key's gate needs `/usr/bin/rrsync`, rsync's restricted wrapper, which rsync 3.2.4 and newer install. It is a Python script:
+
+```bash
+sudo apt install rsync python3
+ls -l /usr/bin/rrsync
+```
+
 ## Add a site
 
 The examples below use `example.com`. Replace it with the site name everywhere.
@@ -36,10 +45,10 @@ sudo /opt/site-hosting/scripts/site-setup.sh example.com --ssh-host <host>
 
 - creates the user `deploy-example-com`. It can log in with a key only, has no sudo, and isn't in `www-data`.
 - creates `/var/www/example.com`, owned by that user with group `www-data`. Directories get mode `2750` and files `0640`.
-- generates an SSH key and authorizes it with `restrict`, which turns off forwarding and terminals but still allows rsync. It prints the private key once and doesn't store it.
+- generates an SSH key and authorizes it with `restrict`, which turns off forwarding and terminals, and with `site-deploy-gate.sh` as its forced command, so the key can upload into `/var/www/example.com` and do nothing else (see [What a deploy key can do](#what-a-deploy-key-can-do)). It prints the private key once and doesn't store it.
 - prints the server's host keys as `known_hosts` lines.
 
-Running it again is safe. It resets ownership and modes and keeps the existing key.
+Running it again is safe. It resets ownership and modes, keeps the existing key, and puts the gate on that key if it has none.
 
 ### 2. Add the secrets in GitHub
 
@@ -85,6 +94,31 @@ The script:
 
 Route `example.com` and `www.example.com` to `http://127.0.0.1:8080`: add the domain to `apache.domains` in the edge config and deploy it with [`edge/deploy.py`](../edge/README.md). Its certificate comes from the domain's `tls_mode`.
 
+## A second tree for a site
+
+A site repo can deploy a second tree with its own deploy user, such as a private app's code that a service reads through group `www-data`, or pages that another site's vhost serves. Prepare it under a name of its own, with `--no-vhost`:
+
+```bash
+sudo /opt/site-hosting/scripts/site-setup.sh example.com-app --ssh-host <host> --no-vhost
+```
+
+This makes the user `deploy-example-com-app`, the directory `/var/www/example.com-app` and a gated key, as for a site, and skips the vhost step, since the tree has no conf of its own. In the site repo, put that user's secrets in a second environment, such as `app`, and add a second job to the caller workflow. The job names that environment and leaves out `vhost_conf`:
+
+```yaml
+  deploy-app:
+    uses: iva2k/site-hosting/.github/workflows/deploy-rsync.yml@v1
+    with:
+      deploy_path: /var/www/example.com-app
+      source: app
+      environment: app
+    secrets:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+      SSH_PORT: ${{ secrets.SSH_PORT }}
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+```
+
 ## Change a vhost conf
 
 Edit the conf in the site repo and push. The deploy run warns **Vhost conf not applied**. Then repeat step 5. Content and `.htaccess` changes don't need this step.
@@ -95,7 +129,35 @@ Edit the conf in the site repo and push. The deploy run warns **Vhost conf not a
 sudo /opt/site-hosting/scripts/site-setup.sh example.com --ssh-host <host> --new-key
 ```
 
-This replaces the user's authorized keys with a new key. Put the new private key in `SSH_KEY`.
+This replaces the user's authorized keys with a new key, which gets the gate. Put the new private key in `SSH_KEY`.
+
+## What a deploy key can do
+
+A site's deploy key is stored in GitHub, so plan for it to leak. `site-setup.sh` authorizes it like this:
+
+```text
+restrict,command="/opt/site-hosting/scripts/site-deploy-gate.sh /var/www/example.com" ssh-ed25519 AAAA... github-actions deploy example.com
+```
+
+`restrict` turns off forwarding and terminals. `command=` makes sshd run the gate, as the deploy user, whatever command the client asks for. The gate reads the request and lets through only the two commands the deploy workflow runs:
+
+- an rsync upload into `/var/www/example.com` or a directory under it. It runs through `rrsync -wo`, rsync's own restricted wrapper, which allows writing only, inside that directory.
+- `cmp -s -- <file under /var/www/example.com> /etc/apache2/sites-available/<same name>`, the workflow's vhost check.
+
+Everything else is refused with a message (`site-deploy-gate: refused: ...`) and a line in the journal. That includes a shell, any other command, `scp` and `sftp`, a download, and a path outside the site directory. To see the refusals:
+
+```bash
+sudo journalctl -t site-deploy-gate
+```
+
+Without the gate, a key with `restrict` alone can run any command as the deploy user. Then whoever holds the key can reach whatever every local account can: services on loopback, files every account can read, and the next local privilege escalation.
+
+- **Keys made before the gate:** run `site-setup.sh` again. It puts the gate on a key that has `restrict` alone and keeps the key itself, so `SSH_KEY` stays as it is. It leaves lines with other options alone and warns about them. A second run changes nothing.
+- **`--no-gate`:** leaves an existing key as it is, and gives a new key `restrict` alone. Use it only for a key that must do more than deploy.
+- **A key that may have leaked:** the gate can't undo what the key did before it had one. Rotate the key (`--new-key`), and look over the deploy user's home directory (`~/.ssh`, `~/.bashrc`, `~/.profile`), which a key without the gate could change.
+- **A change to the workflow** that runs other commands on the server needs the same change in the gate, or the gate refuses those commands.
+
+## Remove a site
 
 ## Remove a site
 
@@ -117,6 +179,8 @@ Then remove the Traefik route and delete the repo's `production` environment.
 - If sshd uses `AllowUsers` or `AllowGroups`, the user must be listed.
 
 **`Host key verification failed`.** The host in `SSH_KNOWN_HOSTS` must match `SSH_HOST` exactly. If the port isn't 22, the lines must start with `[host]:port`. To print them again, rerun `site-setup.sh` with the right `--ssh-host` and `--ssh-port`.
+
+**`site-deploy-gate: refused: ...` in a deploy run.** The deploy key asked for something other than the workflow's upload or vhost check. Usually `deploy_path` isn't the directory `site-setup.sh` was run for (`/var/www/<name>`) or a directory under it. `sudo journalctl -t site-deploy-gate` shows what was asked. `refused: /usr/bin/rrsync is missing` means the server needs rsync 3.2.4 or newer (see [rsync and rrsync](#3-rsync-and-rrsync)).
 
 **rsync `Permission denied`, or Apache returns 403 after a deploy.** Something in the site directory has the wrong owner, group or mode, for example after copying files as root by hand. Rerun `site-setup.sh` to fix it.
 

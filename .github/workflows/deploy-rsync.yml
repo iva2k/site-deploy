@@ -5,6 +5,10 @@
 # site, with no sudo. So this job never reloads Apache. When a site's vhost
 # conf changes, an admin installs it with scripts/site-apply-conf.sh, and this
 # job warns on every deploy until that has happened.
+#
+# The deploy key's forced command on the server, scripts/site-deploy-gate.sh,
+# lets through only this job's two remote commands: the rsync upload and the
+# cmp in "Check vhost conf". Change them and the gate together.
 name: Deploy (rsync)
 
 on:

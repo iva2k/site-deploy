@@ -9,11 +9,14 @@
 #     in www-data, so it can't read other sites.
 #   - /var/www/<site>: owned by that user, group www-data, setgid; directories
 #     2750, files 0640. Apache reads it through the group; nobody else can.
-#   - an SSH key for GitHub Actions, generated here and printed once.
+#   - an SSH key for GitHub Actions, generated here and printed once, with
+#     site-deploy-gate.sh as its forced command: the key can upload into
+#     /var/www/<site> and run the workflow's vhost check, nothing else.
 #   - known_hosts lines for this server, for the SSH_KNOWN_HOSTS secret.
 #
-# Safe to re-run: ownership and modes are reset each time, and a new key is
-# made only when the user has none or --new-key is given.
+# Safe to re-run: ownership and modes are reset each time, a new key is made
+# only when the user has none or --new-key is given, and a key without the
+# gate gets it.
 
 set -euo pipefail
 
@@ -26,6 +29,10 @@ user=""
 ssh_host=""
 ssh_port=22
 new_key=0
+no_gate=0
+no_vhost=0
+gate=$script_dir/site-deploy-gate.sh
+rrsync=/usr/bin/rrsync
 
 usage() {
   cat <<EOF
@@ -42,6 +49,11 @@ Options:
   --user NAME        deploy user (default: deploy-<site>, dots as dashes)
   --root DIR         parent directory of sites (default: $root_dir)
   --new-key          replace the user's authorized keys with a new key
+  --no-gate          leave the key without site-deploy-gate.sh, which limits
+                     it to uploading into the site directory: a new key gets
+                     'restrict' alone, an existing one is left as it is
+  --no-vhost         the tree is not a site of its own (an app's code, pages
+                     another site's vhost serves): skip the vhost conf step
   -h, --help         show this help
 EOF
 }
@@ -58,6 +70,8 @@ while [ $# -gt 0 ]; do
     --user)     need "$@"; user=$2; shift 2 ;;
     --root)     need "$@"; root_dir=$2; shift 2 ;;
     --new-key)  new_key=1; shift ;;
+    --no-gate)  no_gate=1; shift ;;
+    --no-vhost) no_vhost=1; shift ;;
     -h|--help)  usage; exit 0 ;;
     -*)         die "unknown option: $1 (see --help)" ;;
     *)          [ -z "$site" ] || die "unexpected argument: $1"; site=$1; shift ;;
@@ -78,6 +92,21 @@ site_dir=$root_dir/$site
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"
 [ -d "$root_dir" ] || die "$root_dir does not exist"
 getent group "$web_group" >/dev/null || die "group $web_group not found; is Apache installed?"
+if [ "$no_gate" = 1 ]; then
+  key_opts=restrict
+else
+  # The gate runs for every login with the key, so only root may change it. Its
+  # path and the site directory go into authorized_keys and through the deploy
+  # user's shell, so they must be plain.
+  [ -x "$gate" ] || die "$gate not found or not executable (or use --no-gate)"
+  read -r gate_owner gate_mode < <(stat -c '%U %a' -- "$gate")
+  if [ "$gate_owner" != root ] || (( (8#$gate_mode & 8#022) != 0 )); then
+    die "$gate must be owned by root and writable only by root"
+  fi
+  [[ $gate$site_dir =~ ^[A-Za-z0-9/._-]+$ ]] ||
+    die "can't name '$gate $site_dir' in a key: only letters, digits and . _ - / (or use --no-gate)"
+  key_opts="restrict,command=\"$gate $site_dir\""
+fi
 # Commands below run as the deploy user, who may not be able to read the
 # directory sudo started in (find fails when it can't return to it).
 cd /
@@ -121,22 +150,65 @@ echo "owner $user, group $web_group, directories 2750, files 0640"
 say "SSH key"
 ssh_dir=$home/.ssh
 private_key=""
+
+# Replace authorized_keys with stdin. Written as the user, so a symlinked
+# ~/.ssh can't redirect a root write, and renamed into place, so sshd never
+# reads half a file. $1 is expanded by the inner sh, so the single quotes are
+# intended.
+write_keys() {
+  # shellcheck disable=SC2016
+  runuser -u "$user" -- sh -c \
+    'umask 077 && mkdir -p "$1" && chmod 700 "$1" && cat > "$1/authorized_keys.new" &&
+     chmod 600 "$1/authorized_keys.new" && mv -f "$1/authorized_keys.new" "$1/authorized_keys"' \
+    sh "$ssh_dir"
+}
+
 if [ "$new_key" = 1 ] || [ ! -s "$ssh_dir/authorized_keys" ]; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   ssh-keygen -q -t ed25519 -N '' -C "github-actions deploy $site" -f "$tmp/key"
   private_key=$(cat "$tmp/key")
-  # restrict: no forwarding and no terminal; running a command (rsync) works.
-  # Written as the user, so a symlinked ~/.ssh can't redirect a root write.
-  # $1 is expanded by the inner sh, so the single quotes are intended.
-  # shellcheck disable=SC2016
-  printf 'restrict %s\n' "$(cat "$tmp/key.pub")" |
-    runuser -u "$user" -- sh -c \
-      'umask 077 && mkdir -p "$1" && chmod 700 "$1" && cat > "$1/authorized_keys" && chmod 600 "$1/authorized_keys"' \
-      sh "$ssh_dir"
+  # restrict: no forwarding and no terminal. command=: the gate decides what runs.
+  printf '%s %s\n' "$key_opts" "$(cat "$tmp/key.pub")" | write_keys
   echo "new key authorized in $ssh_dir/authorized_keys (any previous keys removed)"
+elif [ "$no_gate" = 1 ]; then
+  echo "keeping the key in $ssh_dir/authorized_keys (--new-key replaces it); --no-gate: left as it is"
 else
   echo "keeping the key in $ssh_dir/authorized_keys (--new-key replaces it)"
+  # Put the gate on keys this script wrote before it had one ('restrict' alone),
+  # and on keys whose gate names another path. Other lines stay as they are.
+  keys=$(runuser -u "$user" -- cat -- "$ssh_dir/authorized_keys") ||
+    die "cannot read $ssh_dir/authorized_keys as $user"
+  out="" gated=0 other=0
+  while IFS= read -r line; do
+    case $line in
+      ''|'#'*|"$key_opts "*) ;;
+      'restrict '*)
+        line="$key_opts ${line#restrict }"; gated=$((gated + 1)) ;;
+      'restrict,command="'*'/site-deploy-gate.sh '*'" '*)
+        line="$key_opts ${line#*\" }"; gated=$((gated + 1)) ;;
+      *)
+        other=$((other + 1)) ;;
+    esac
+    out+=$line$'\n'
+  done <<< "$keys"
+  if [ "$gated" -gt 0 ]; then
+    printf '%s' "$out" | write_keys
+    echo "gate put on $gated key(s); the keys themselves are unchanged"
+  else
+    echo "gate already in place"
+  fi
+  [ "$other" = 0 ] ||
+    warn "$other line(s) in $ssh_dir/authorized_keys have options this script doesn't write, so they were left as they are. A key there without the gate can run any command as $user"
+fi
+if [ "$no_gate" = 0 ]; then
+  echo "gate: the key can upload into $site_dir and run the vhost check, nothing else"
+  [ -x "$rrsync" ] ||
+    warn "$rrsync not found, so the gate refuses every upload: install rsync 3.2.4 or newer, which ships it"
+  command -v python3 >/dev/null ||
+    warn "python3 not found, which $rrsync needs: install python3"
+elif [ -n "$private_key" ]; then
+  echo "no gate (--no-gate): this key can run any command as $user"
 fi
 
 # --- host keys ----------------------------------------------------------------
@@ -156,7 +228,9 @@ done
 # --- vhost conf ---------------------------------------------------------------
 say "Vhost conf"
 avail=/etc/apache2/sites-available/$site.conf
-if [ -L "$avail" ]; then
+if [ "$no_vhost" = 1 ]; then
+  echo "skipped (--no-vhost): this tree isn't a site of its own, so it has no conf to install"
+elif [ -L "$avail" ]; then
   warn "$avail is a symlink to $(readlink -f -- "$avail"), which $user can edit. Replace it with a root-owned copy: sudo $script_dir/site-apply-conf.sh $site"
 elif [ -e "$avail" ]; then
   echo "installed: $avail"
@@ -165,7 +239,11 @@ else
 fi
 
 # --- what to put in GitHub ----------------------------------------------------
-say "GitHub: site repo > Settings > Environments > production > secrets"
+if [ "$no_vhost" = 1 ]; then
+  say "GitHub: site repo > Settings > Environments > <this tree's own environment> > secrets"
+else
+  say "GitHub: site repo > Settings > Environments > production > secrets"
+fi
 echo "  SSH_HOST         $ssh_host"
 echo "  SSH_USER         $user"
 [ "$ssh_port" = 22 ] || echo "  SSH_PORT         $ssh_port"
@@ -184,3 +262,7 @@ printf '%s' "$known_hosts"
 
 say "Caller workflow input"
 echo "  deploy_path: $site_dir"
+if [ "$no_vhost" = 1 ]; then
+  echo "  vhost_conf:  leave it out"
+  echo "  environment: the environment that holds the secrets above"
+fi
