@@ -27,7 +27,7 @@ public-key auth.
 
 Usage:
     python deploy.py user@edge-host
-    python deploy.py user@edge-host --remote-dir ~/blondie-edge --no-up
+    python deploy.py user@edge-host --remote-dir ~/site-edge --no-up
     python deploy.py edge-host -i ~/.ssh/id_ed25519 -p 2222
     python deploy.py edge-host --reuse                 # keep remote .env / routes.yml
     python deploy.py edge-host --no-multiplex          # one prompt per command
@@ -1473,7 +1473,7 @@ if cd {remote_dir} 2>/dev/null; then
     TS=$(date +%Y%m%d-%H%M%S)
     for f in .env dynamic/routes.yml; do
         if [ -f "$f" ]; then
-            cp "$f" "$f.bak-$TS"
+            (umask 077 && cp "$f" "$f.bak-$TS")
             echo "  backed up $f -> $f.bak-$TS"
         fi
     done
@@ -1870,9 +1870,12 @@ def build_unified_deploy_script(
       2. Pre-flight: docker / docker-compose / docker-info / KVM / port check
          with self-detection of our own running traefik.
       3. Backup (when ``do_backup``) of every existing remote file that
-         ``files`` overwrites. A failed copy exits 20 before any upload.
+         ``files`` overwrites, owner-only. A failed copy exits 20 before any
+         upload.
       4. File uploads via base64 heredocs (no rsync / scp needed,
-         everything goes through the existing ssh stdin pipe).
+         everything goes through the existing ssh stdin pipe). ``.env`` and
+         its backups end up mode 600, also when an older deploy left them
+         readable.
       5. ``docker compose up -d`` (unless ``no_up``).
       6. Post-launch: container status, port mappings, host listeners,
          HTTP probes, recent traefik log entries.
@@ -1993,7 +1996,8 @@ def build_unified_deploy_script(
         add("    TS=$(date +%Y%m%d-%H%M%S)")
         add(f"    for f in {backup_paths}; do")
         add('        if [ -f "$f" ]; then')
-        add('            cp "$f" "$f.bak-$TS" || { echo "  FAIL: could not back up $f"; exit 20; }')
+        # A backup is the operator's own copy, and .env's holds secrets: owner-only.
+        add('            (umask 077 && cp "$f" "$f.bak-$TS") || { echo "  FAIL: could not back up $f"; exit 20; }')
         add('            echo "  backed up $f -> $f.bak-$TS"')
         add("        fi")
         add("    done")
@@ -2009,11 +2013,21 @@ def build_unified_deploy_script(
     for relpath, content in files:
         content_b64 = base64.b64encode(content).decode("ascii")
         eof = f"EDGE_EOF_{secrets.token_hex(8)}"
-        add(f"base64 -d > {shlex.quote(relpath)} <<'{eof}'")
+        # .env holds the DNS provider's API key and the dashboard's credentials:
+        # a new one is created owner-only (an existing one keeps its mode; see below).
+        decode = f"base64 -d > {shlex.quote(relpath)}"
+        if relpath == ".env":
+            decode = f"(umask 077 && {decode})"
+        add(f"{decode} <<'{eof}'")
         # base64 output wraps lines automatically; embed verbatim.
         add(content_b64)
         add(eof)
         add(f'echo "  pushed {relpath} ($(wc -c < {shlex.quote(relpath)}) bytes)"')
+    # Overwriting a file keeps its mode, and older deploys left .env and its
+    # backups 0644 or 0664: tighten them on every deploy, pushed or not.
+    add("for f in .env .env.bak-*; do")
+    add('    if [ -f "$f" ]; then chmod 600 "$f" || echo "  WARN: could not chmod 600 $f"; fi')
+    add("done")
     add("")
 
     # ---- compose up ----
@@ -2078,7 +2092,7 @@ def main() -> int:
     """Entry point: parse args, discover tools, set up multiplex master, deploy."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("ssh_target", help="SSH destination, e.g. user@edge-host or host alias from ~/.ssh/config")
-    parser.add_argument("--remote-dir", default="~/blondie-edge", help="remote directory (default: %(default)s)")
+    parser.add_argument("--remote-dir", default="~/site-edge", help="remote directory (default: %(default)s)")
     parser.add_argument("-i", "--identity", help="SSH private key file")
     parser.add_argument("-p", "--port", type=int, help="SSH port")
     parser.add_argument(

@@ -43,7 +43,7 @@ Useful flags:
 
 | Flag                     | Purpose                                                                       |
 | :----------------------- | :---------------------------------------------------------------------------- |
-| `--remote-dir <path>`    | Install location on the server (default `~/blondie-edge`).                    |
+| `--remote-dir <path>`    | Install location on the server (default `~/site-edge`).                    |
 | `-i <key>` / `-p <port>` | SSH identity / port overrides (forwarded to ssh).                             |
 | `--reuse`                | Skip interview; keep remote `.env` and `routes.yml`. Pushes compose + README. |
 | `--no-up`                | Push files only; don't run `docker compose up -d`.                            |
@@ -53,6 +53,8 @@ Useful flags:
 | `--config <file>`        | Instance config (answers the interview). Default: `config.yaml` next to `deploy.py`. |
 | `--env-file <file>`      | Local `.env` with provider secrets, merged into the pushed `.env`. Default: `.env` next to `deploy.py`. |
 | `--render-only <dir>`    | Write the rendered `docker-compose.yml` and `dynamic/routes.yml` into `<dir>` and stop: no SSH. Diff them against the server before a deploy. |
+
+**An install in another directory** (older versions of `deploy.py` had a different default) keeps working: pass its directory with `--remote-dir` on every deploy. The directory's name is the compose project's name, so a deploy to the new default would start a second stack beside it, with a new, empty certificate volume that requests every certificate again. While the old stack runs, that deploy stops at the port check (`:80` / `:443` held by another Traefik); once it is stopped, nothing does.
 
 ### Tooling discovery
 
@@ -82,7 +84,7 @@ The script asks for: Let's Encrypt email, `dev1` public hostname + LAN target UR
 
 Before pushing, the script checks that `docker` and `docker compose` are usable on the remote. If either is missing it prints distro-specific install instructions (Debian/Ubuntu, RHEL/Fedora, Arch, plus the universal `get.docker.com` one-liner) and aborts.
 
-Every remote file a deploy overwrites, with or without `--reuse`, is backed up first to `<file>.bak-YYYYmmdd-HHMMSS` - re-deploying never silently destroys hand edits. If a backup fails, the deploy stops before it pushes anything.
+Every remote file a deploy overwrites, with or without `--reuse`, is backed up first to `<file>.bak-YYYYmmdd-HHMMSS` - re-deploying never silently destroys hand edits. If a backup fails, the deploy stops before it pushes anything. Backups are readable only by the deploying user, and every deploy sets `.env` and its backups to mode `600`, since they hold the DNS provider's API key and the dashboard's credentials; this also repairs an install whose `.env` an older deploy left readable by every account.
 
 To re-deploy preserving the on-server `.env` and `routes.yml` (e.g. just to push an updated `docker-compose.yml` or restart the stack), use `--reuse`:
 
@@ -94,8 +96,8 @@ python edge/deploy.py user@edge-host --reuse
 
 ### Option B - Manual setup on the edge host
 
-1. Copy this directory to the host (e.g. `scp -r edge/ user@edge-host:~/blondie-edge`).
-2. Copy `.env.example` to `.env` and set `ACME_EMAIL`.
+1. Copy this directory to the host (e.g. `scp -r edge/ user@edge-host:~/site-edge`).
+2. Copy `.env.example` to `.env`, set `ACME_EMAIL` and `chmod 600 .env`.
 3. Edit [`dynamic/routes.yml`](dynamic/routes.yml):
    * Replace `dev1.example.com` / `prod1.example.com` with your real `Host(...)` rules.
    * Replace the placeholder LAN URLs with your actual laptop and desktop addresses.
@@ -233,7 +235,7 @@ The dashboard router in `dynamic/routes.yml` is commented out. To enable:
 * **ACME fails with `unable to obtain authorization`** - `:80` is not actually reaching the edge host. Check the router forward and that nothing else (modem, ISP) is intercepting `:80`.
 * **`404 page not found`** - the request hostname doesn't match any router rule. Check `Host(...)` values and DNS.
 * **`Bad Gateway` (502)** - Traefik can't reach the LAN target. Check the target is up, listening on the configured port, and reachable from the edge host (`curl http://<lan-ip>:8080/` from the edge host).
-* **Cert renewal questions** - `letsencrypt/acme.json` lives in the `traefik-letsencrypt` named volume. Docker prefixes it with the compose project name (the remote dir basename, e.g. `~/blondie-edge` → `blondie-edge_traefik-letsencrypt`). Find the actual name with:
+* **Cert renewal questions** - `letsencrypt/acme.json` lives in the `traefik-letsencrypt` named volume. Docker prefixes it with the compose project name (the remote dir basename, e.g. `~/site-edge` → `site-edge_traefik-letsencrypt`). Find the actual name with:
 
   ```bash
   docker volume ls --format '{{.Name}}' | grep traefik-letsencrypt
@@ -312,7 +314,7 @@ echo | openssl s_client -connect example.com:443 -servername example.com 2>/dev/
 
 # What certs has Traefik actually obtained?
 ssh user@host '
-  TID=$(docker compose -f ~/blondie-edge/docker-compose.yml ps -q traefik)
+  TID=$(docker compose -f ~/site-edge/docker-compose.yml ps -q traefik)
   docker exec "$TID" cat /letsencrypt/acme.json | python3 -c "
 import json,sys; d=json.load(sys.stdin)
 for c in d.get(\"le\",{}).get(\"Certificates\") or []:
@@ -339,7 +341,7 @@ To retry a failed renewal, find the cause with [Debugging cert issues on the ser
 
 ```bash
 ssh user@edge-host
-cd ~/blondie-edge
+cd ~/site-edge
 docker compose logs traefik > "traefik-$(date +%F).log" 2>&1
 docker compose up -d --force-recreate traefik
 ```
@@ -385,7 +387,7 @@ The stored certs survive, and Traefik renews only those that are due. Use `--for
 
    ```bash
    ssh user@edge-host
-   cd ~/blondie-edge
+   cd ~/site-edge
    cat >> .env <<'EOF'
    CLOUDFLARE_DNS_API_TOKEN=your_token_here
    EOF
@@ -499,7 +501,7 @@ Namecheap's API is gated behind eligibility + IP whitelisting, which makes it th
    chmod 600 edge/.env
    ./edge/deploy.py user@edge-host
    # Watch the cert come in:
-   ssh user@edge-host 'cd ~/blondie-edge && docker compose logs -f traefik' | grep -i acme
+   ssh user@edge-host 'cd ~/site-edge && docker compose logs -f traefik' | grep -i acme
    ```
 
 **Common Namecheap failures.** `Invalid request IP` = whitelist mismatch (check the IP your traefik container is calling out from - usually the host's public IP, not the docker bridge). `API Key is invalid` = either typo or API access never got enabled. `No Privilege` = account doesn't satisfy the eligibility check.
@@ -546,7 +548,7 @@ ZoneEdit's DNS-01 uses the same Dynamic DNS auth token that drives their dyndns 
    chmod 600 edge/.env
    ./edge/deploy.py user@edge-host
    # Watch the cert come in:
-   ssh user@edge-host 'cd ~/blondie-edge && docker compose logs -f traefik' | grep -i acme
+   ssh user@edge-host 'cd ~/site-edge && docker compose logs -f traefik' | grep -i acme
    ```
 
    ZoneEdit accepts only TXT records named `_acme-challenge`, so `LEGO_DISABLE_CNAME_SUPPORT` is required when the zone has a wildcard CNAME. See step 5 of [Switching to DNS-01 wildcard](#switching-to-dns-01-wildcard).
@@ -584,7 +586,7 @@ If you see `TRAEFIK DEFAULT CERT`, Traefik never successfully provisioned a cert
 
 ```bash
 ssh user@edge-host
-cd ~/blondie-edge
+cd ~/site-edge
 
 # Live tail filtered to ACME activity for one domain:
 docker compose logs -f traefik 2>&1 | grep -iE 'acme|example\.com|le-dns|le-http'
@@ -664,11 +666,11 @@ To make Traefik try again from scratch (without nuking everything):
 
 ```bash
 ssh user@edge-host
-cd ~/blondie-edge
+cd ~/site-edge
 
 # Pick ONE resolver to retry; leave the others' caches alone:
 docker compose stop traefik
-docker run --rm -v blondie-edge_traefik-letsencrypt:/data alpine \
+docker run --rm -v site-edge_traefik-letsencrypt:/data alpine \
   rm -f /data/acme-le-dns-namecheap.json
 docker compose up -d traefik
 docker compose logs -f traefik 2>&1 | grep -iE 'acme|le-dns-namecheap'
@@ -681,7 +683,7 @@ Don't do this casually with the production LE caServer - it counts toward the 50
 * **`Invalid request IP`** - your edge host's outbound public IP isn't whitelisted at <https://ap.www.namecheap.com/settings/tools/apiaccess/>. Find what IP traefik is calling out from:
 
   ```bash
-  ssh user@edge-host 'docker compose -f ~/blondie-edge/docker-compose.yml exec traefik wget -qO- https://api.ipify.org'
+  ssh user@edge-host 'docker compose -f ~/site-edge/docker-compose.yml exec traefik wget -qO- https://api.ipify.org'
   # Add that IP to the Namecheap whitelist. If it differs from your DNS A-record IP, your host has split inbound/outbound IPs - whitelist the OUTBOUND one (what shows up here).
   ```
 
@@ -702,7 +704,7 @@ Don't do this casually with the production LE caServer - it counts toward the 50
 * **`704: Only _acme-challenge TXT records may be updated (example.com)`** - the zone has a wildcard CNAME, so lego tried to write the challenge at `example.com`. The credentials are fine. On the edge host:
 
   ```bash
-  cd ~/blondie-edge
+  cd ~/site-edge
   printf '\nLEGO_DISABLE_CNAME_SUPPORT=true\n' >> .env
   docker compose up -d --force-recreate traefik
   ```
@@ -714,7 +716,7 @@ Don't do this casually with the production LE caServer - it counts toward the 50
   1. **Raise `delaybeforechecks` to 300s** - edit the rendered `docker-compose.yml` on the edge host, and repeat the edit after each deploy, which renders the file again:
 
      ```bash
-     cd ~/blondie-edge
+     cd ~/site-edge
      sed -i '/le-dns-zoneedit/s/delaybeforechecks=120s/delaybeforechecks=300s/' docker-compose.yml
      docker compose up -d --force-recreate traefik
      ```
@@ -733,9 +735,9 @@ If you upgraded to multi-resolver from an older deploy, you may see a `providerN
 
 ```bash
 ssh user@edge-host
-docker exec $(docker compose -f ~/blondie-edge/docker-compose.yml ps -q traefik) \
+docker exec $(docker compose -f ~/site-edge/docker-compose.yml ps -q traefik) \
   rm -f /letsencrypt/acme.json
-docker compose -f ~/blondie-edge/docker-compose.yml up -d --force-recreate traefik
+docker compose -f ~/site-edge/docker-compose.yml up -d --force-recreate traefik
 ```
 
 ### Bot-noise expectation-setting
@@ -756,15 +758,15 @@ The `acme.json` file holds your registered ACME account, all issued certs, and t
 ```bash
 ssh user@edge-host
 docker volume ls --format '{{.Name}}' | grep traefik-letsencrypt
-# usually: blondie-edge_traefik-letsencrypt
+# usually: site-edge_traefik-letsencrypt
 
 # Backup:
-docker run --rm -v blondie-edge_traefik-letsencrypt:/data alpine \
+docker run --rm -v site-edge_traefik-letsencrypt:/data alpine \
   tar czf - /data > acme-$(date +%F).tgz
 
 # Restore on a new host (after `docker compose up -d` once):
 docker compose down
-docker run --rm -i -v blondie-edge_traefik-letsencrypt:/data alpine \
+docker run --rm -i -v site-edge_traefik-letsencrypt:/data alpine \
   tar xzf - -C / < acme-2026-04-26.tgz
 docker compose up -d
 ```
