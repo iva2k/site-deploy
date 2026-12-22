@@ -13,7 +13,7 @@ Shared hosting for static sites that Apache serves from one server behind Traefi
 | [`examples/starter/`](examples/starter/README.md) | `new-site.py` and its template: a new site repo with its page, vhost conf, deploy workflow, AGENTS.md and a backlog of the launch steps |
 | [`examples/AGENTS.md`](examples/AGENTS.md) | Instructions for coding agents in site repos: the shared part above its "This server" marker, which each site repo keeps unchanged and completes with its own server section |
 | [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site or a second tree, key rotation, what a deploy key can do, troubleshooting |
-| [`edge/`](edge/README.md) | The edge: Traefik with Let's Encrypt (HTTP-01 and DNS-01), routes to Apache and LAN hosts, and `deploy.py`, which renders and pushes it over SSH from an instance config (`--config`, `--env-file`) |
+| [`edge/`](edge/README.md) | The edge: Traefik with Let's Encrypt (HTTP-01 and DNS-01), routes to Apache and LAN hosts, and `deploy.py`, which sets up the server over SSH (key login, packages, Apache's port, `/opt/site-hosting`) and then renders and pushes the edge from an instance config (`--config`, `--env-file`) |
 
 ## How it fits together
 
@@ -78,4 +78,4 @@ Site repos call `@v1`, a tag that moves forward through compatible changes. To c
 
 3. A change that breaks callers, such as a renamed or removed input, gets `v2`. Each site moves when you update its caller.
 
-Changes to `scripts/` reach the server when you pull this repo there (see [server setup](docs/server-setup.md)). Changes to `edge/` reach it with the next `edge/deploy.py` run; `--render-only` writes the files it would push, to compare with the server's first.
+Changes to `scripts/` reach the server when `/opt/site-hosting` is updated there: `edge/deploy.py` does it after showing you the incoming diff, or you do it by hand (see [server setup](docs/server-setup.md)). Changes to `edge/` reach it with the next `edge/deploy.py` run; `--render-only` writes the files it would push, to compare with the server's first.

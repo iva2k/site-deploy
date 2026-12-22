@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 # edge/deploy.py
-"""Deploy the LAN edge Traefik stack to a remote server over SSH.
+"""Set up a site-hosting server over SSH and deploy its edge (Traefik).
+
+From zero, a plain ``deploy.py user@host`` does every step on the server:
+
+  1. Key login: when it doesn't work yet, makes ``~/.ssh/id_ed25519`` (or
+     the ``-i`` key) if missing and adds it to the server's authorized_keys
+     over one password login.
+  2. The server step (skip with ``--no-server``): packages, Apache's modules
+     and its port behind the edge (127.0.0.1:8080), and this repo in
+     /opt/site-hosting, cloned, or updated after you have read the incoming
+     diff. It shows what it would change and asks first; a server that is set
+     up needs nothing and asks nothing.
+  3. The edge (skip with ``--server-only``), as below.
 
 Interviews the operator for site-specific values (ACME email, public
 hostnames, LAN target URLs), assembles the edge/ files in memory,
@@ -27,6 +39,8 @@ public-key auth.
 
 Usage:
     python deploy.py user@edge-host
+    python deploy.py user@edge-host --server-only      # key login and the server step, no edge
+    python deploy.py user@edge-host --no-server        # the edge alone
     python deploy.py user@edge-host --remote-dir '~/site-edge' --no-up  # quote ~ for the server
     python deploy.py edge-host -i ~/.ssh/id_ed25519 -p 2222
     python deploy.py edge-host --reuse                 # keep remote .env / routes.yml
@@ -45,6 +59,7 @@ import ipaddress
 import json
 import os
 import platform
+import pydoc
 import re
 import secrets
 import shlex
@@ -1319,6 +1334,514 @@ def close_ssh_master(ssh_bin: str, ssh_target: str, socket_path: str) -> None:
     )
 
 
+def ask_yes(label: str, *, default: bool) -> bool:
+    """Ask a yes/no question; Enter gives ``default``, and no input at all (EOF) means no."""
+    try:
+        raw = input(f"{label} {'[Y/n]' if default else '[y/N]'} ").strip().lower()
+    except EOFError:
+        print()
+        return False
+    return default if not raw else raw in ("y", "yes")
+
+
+# Run by the login shell of a password login. Appends the public key on stdin
+# to ~/.ssh/authorized_keys unless that exact line is there already.
+ADD_KEY_COMMAND = (
+    "umask 077 && mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch \"$f\" && k=$(cat) && "
+    'if grep -qxF -- "$k" "$f"; then echo "the key was already in $f"; '
+    'else { [ ! -s "$f" ] || [ -z "$(tail -c1 "$f")" ] || echo; printf "%s\\n" "$k"; } >> "$f" '
+    '&& echo "key added to $f"; fi'
+)
+
+
+def key_has_passphrase(keygen: str, key: Path) -> bool:
+    """True if ``key`` can't be read with an empty passphrase."""
+    result = subprocess.run(
+        [keygen, "-y", "-P", "", "-f", to_msys_path(str(key))],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode != 0
+
+
+def setup_key_login(
+    tools: SshTools, ssh_target: str, identity: str | None, port: int | None
+) -> tuple[str, str | None] | None:
+    """Make key login to ``ssh_target`` work: the first step for a server from zero.
+
+    The key is ``identity``, or ``~/.ssh/id_ed25519``; ssh-keygen makes it when
+    it doesn't exist. Its public half goes into the server's
+    ``~/.ssh/authorized_keys`` over one password login. Returns the key's path
+    and, when sshpass took the password, the password (sudo's, most likely);
+    None when key login still doesn't work.
+    """
+    key = Path(identity).expanduser() if identity else Path.home() / ".ssh" / "id_ed25519"
+    # A key in Python's home that ssh doesn't look at by itself (an MSYS2 ssh
+    # can have another home) may already be authorized.
+    if key.exists() and can_connect_without_password(tools.ssh, ssh_target, str(key), port):
+        print(f"  Key login works with {key}.\n")
+        return str(key), None
+    keygen = find_app("ssh-keygen", Path(tools.ssh).parent)
+    if not keygen:
+        print("  ssh-keygen not found next to ssh: make a key with it and pass it with -i.", file=sys.stderr)
+        return None
+    if not key.exists():
+        key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        print(f"  Making a new key, {key}. ssh-keygen asks for a passphrase: Enter for none.")
+        comment = f"{getpass.getuser()}@{socket.gethostname()} site-hosting"
+        made = subprocess.run([keygen, "-t", "ed25519", "-f", to_msys_path(str(key)), "-C", comment], check=False)
+        repair_console_output()
+        if made.returncode != 0 or not key.exists():
+            print("  ssh-keygen failed.", file=sys.stderr)
+            return None
+    pub_path = Path(f"{key}.pub")
+    if not pub_path.exists():
+        print(f"  {pub_path} is missing. Write it with: ssh-keygen -y -f {key} > {pub_path}", file=sys.stderr)
+        return None
+    pub = pub_path.read_text(encoding="utf-8").strip()
+
+    print(f"  Adding {pub_path.name} to ~/.ssh/authorized_keys on {ssh_target}, over one password login.")
+    opts = [*DEFAULT_SSH_OPTS, "-o", "PubkeyAuthentication=no", *ssh_args(None, port)]
+    prefix: list[str] = []
+    password: str | None = None
+    pwd_file: str | None = None
+    if tools.sshpass:
+        verified = verify_ssh_password(tools.sshpass, tools.ssh, ssh_target, opts)
+        if verified is None:
+            return None
+        password, pwd_file = verified
+        prefix = [tools.sshpass, "-f", to_msys_path(pwd_file)]
+    try:
+        # ssh reads a password from the terminal, not from stdin, which
+        # carries the key; its errors go straight to the console.
+        added = subprocess.run(
+            [*prefix, tools.ssh, *opts, ssh_target, ADD_KEY_COMMAND],
+            input=(pub + "\n").encode("utf-8"),
+            stdout=subprocess.PIPE,
+            check=False,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        print("  The server didn't answer in time.", file=sys.stderr)
+        return None
+    finally:
+        repair_console_output()
+        if pwd_file is not None:
+            try:
+                os.unlink(pwd_file)
+            except OSError:
+                pass
+    if added.returncode != 0:
+        print(
+            f"  Adding the key failed (ssh exit {added.returncode}). If the server takes no passwords,\n"
+            "  add this line to ~/.ssh/authorized_keys there some other way, then run this again:\n"
+            f"    {pub}",
+            file=sys.stderr,
+        )
+        return None
+    print(f"  {added.stdout.decode('utf-8', errors='replace').strip()}")
+    if can_connect_without_password(tools.ssh, ssh_target, str(key), port):
+        print("  Key login works.\n")
+        return str(key), password
+    if key_has_passphrase(keygen, key):
+        print(f"  The key has a passphrase: add it to your agent (ssh-add {key}), then run this again.", file=sys.stderr)
+    else:
+        print(
+            "  The server still refuses the key. Check sshd's PubkeyAuthentication and AllowUsers there,\n"
+            "  and that only you can write your home directory and ~/.ssh.",
+            file=sys.stderr,
+        )
+    return None
+
+
+# ---- the server step --------------------------------------------------------
+#
+# What a site-hosting server needs besides the edge (docs/server-setup.md,
+# "Once per server"): packages, Apache's modules and its port behind the edge,
+# and this repo in /opt/site-hosting, whose scripts run as root. "inspect"
+# runs as the login user and changes nothing. "review" (git fetch and the
+# incoming diff) and "apply" run as root, through sudo. Every step checks
+# first, so a run on a server that is set up changes nothing.
+
+SITE_HOSTING_DIR = "/opt/site-hosting"
+SITE_HOSTING_REPO = "https://github.com/iva2k/site-hosting.git"
+
+SERVER_SCRIPT_BODY = r"""
+PACKAGES="apache2 git rsync python3 ca-certificates"
+MODULES="rewrite remoteip deflate expires"
+LISTEN=127.0.0.1:8080
+PORTS=/etc/apache2/ports.conf
+# A Listen on port 80 (with or without a protocol), which the edge (Traefik) takes.
+LISTEN80='^[[:space:]]*Listen[[:space:]]+([^[:space:]]*:)?80([[:space:]]+[[:alnum:]]+)?[[:space:]]*$'
+
+g() { git -c safe.directory="$DIR" -C "$DIR" "$@"; }
+
+missing_packages() {
+  local p out=""
+  for p in $PACKAGES; do
+    # shellcheck disable=SC2016
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q ' installed$' || out="$out $p"
+  done
+  echo "${out# }"
+}
+
+modules_off() {
+  local m out=""
+  for m in $MODULES; do
+    [ -e "/etc/apache2/mods-enabled/$m.load" ] || out="$out $m"
+  done
+  echo "${out# }"
+}
+
+# The address of every Listen on port 8080 in the files Apache reads.
+listens_8080() {
+  cat -- "$PORTS" /etc/apache2/conf-enabled/*.conf /etc/apache2/sites-enabled/* 2>/dev/null |
+    sed -nE 's/^[[:space:]]*Listen[[:space:]]+([^[:space:]]+).*/\1/p' | grep -E '(^|:)8080$'
+}
+
+inspect() {
+  local uid missing off on8080 files
+  uid=$(id -u)
+  echo "set: uid=$uid"
+  if [ "$uid" != 0 ]; then
+    if ! command -v sudo >/dev/null; then
+      echo "error: you aren't root and sudo isn't installed: log in as root, or install sudo"
+    elif sudo -n true 2>/dev/null; then
+      echo "set: sudo=nopass"
+    fi
+  fi
+  if ! command -v apt-get >/dev/null || ! command -v dpkg-query >/dev/null; then
+    echo "error: no apt-get: this step knows Debian and Ubuntu only. Set the server up by hand (docs/server-setup.md) and pass --no-server"
+    return
+  fi
+  missing=$(missing_packages)
+  if [ -n "$missing" ]; then echo "plan: install packages: $missing"; else echo "ok: packages: $PACKAGES"; fi
+  if [ ! -f "$PORTS" ]; then
+    echo "plan: once apache2 is in: enable modules $MODULES, and Listen $LISTEN in ports.conf instead of Listen 80"
+  else
+    off=$(modules_off)
+    if [ -n "$off" ]; then echo "plan: enable Apache modules: $off"; else echo "ok: Apache modules: $MODULES"; fi
+    on8080=$(listens_8080 | tr '\n' ' ')
+    if [ -z "$on8080" ]; then
+      echo "plan: ports.conf: add Listen $LISTEN, where the edge sends requests"
+    elif ! listens_8080 | grep -qxF "$LISTEN"; then
+      echo "warn: Apache listens on ${on8080% }, which other hosts may reach; the edge needs only $LISTEN"
+    else
+      echo "ok: Apache listens on $LISTEN"
+    fi
+    if grep -qsE "$LISTEN80" "$PORTS"; then
+      echo "plan: ports.conf: comment out Listen 80, so the edge (Traefik) can take :80; vhosts on *:80 stop answering"
+    fi
+    files=$(grep -lsE "$LISTEN80" /etc/apache2/conf-enabled/*.conf /etc/apache2/sites-enabled/* | tr '\n' ' ')
+    [ -z "$files" ] || echo "warn: Listen 80 in ${files% }, which the edge needs: remove it by hand"
+    [ ! -e /etc/apache2/mods-enabled/ssl.load ] ||
+      echo "warn: mod_ssl is enabled, so Apache may hold :443, which the edge needs: sudo a2dismod ssl, if no site uses it"
+  fi
+  inspect_repo
+}
+
+inspect_repo() {
+  local owner mode head branch remote merge url up
+  if [ ! -e "$DIR" ]; then
+    echo "plan: clone $REPO into $DIR"
+    return
+  fi
+  if [ ! -d "$DIR/.git" ]; then
+    echo "error: $DIR exists but isn't a git clone: move it away, then run this again"
+    return
+  fi
+  read -r owner mode < <(stat -c '%U %a' -- "$DIR")
+  if [ "$owner" != root ] || (( (8#$mode & 8#022) != 0 )); then
+    echo "error: $DIR belongs to $owner with mode $mode, but its scripts run as root, so only root may change it: sudo chown -R root:root $DIR && sudo chmod -R go-w $DIR"
+    return
+  fi
+  if ! command -v git >/dev/null; then
+    echo "warn: git is missing, so $DIR wasn't checked for updates: run this again after the install"
+    return
+  fi
+  if ! head=$(g rev-parse HEAD 2>/dev/null); then
+    echo "error: git can't read $DIR"
+    return
+  fi
+  if ! branch=$(g symbolic-ref --quiet --short HEAD); then
+    echo "error: $DIR isn't on a branch (HEAD ${head:0:12}): update it by hand"
+    return
+  fi
+  if ! remote=$(g config "branch.$branch.remote") || ! merge=$(g config "branch.$branch.merge") ||
+     ! url=$(g remote get-url "$remote"); then
+    echo "error: $DIR's branch $branch tracks no remote branch: update it by hand"
+    return
+  fi
+  if [ -n "$(g status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    echo "error: $DIR has local changes (git -C $DIR status): commit or drop them, then run this again"
+    return
+  fi
+  up=$(git ls-remote -- "$url" "$merge" 2>/dev/null | cut -f1)
+  if [ -z "$up" ]; then
+    echo "error: can't reach $url to look for updates"
+  elif [ "$up" = "$head" ]; then
+    echo "ok: $DIR at ${head:0:12}, the same as $url"
+  else
+    echo "plan: update $DIR from ${head:0:12} to ${up:0:12}, after you read the diff"
+    echo "set: upstream=$up"
+  fi
+}
+
+# Fetch, check that $TARGET is a fast-forward, and print what it brings.
+review() {
+  local branch remote
+  if ! branch=$(g symbolic-ref --quiet --short HEAD) || ! remote=$(g config "branch.$branch.remote"); then
+    echo "error: $DIR's branch tracks no remote branch"
+    return 1
+  fi
+  if ! g fetch --quiet "$remote"; then
+    echo "error: git fetch in $DIR failed"
+    return 1
+  fi
+  if ! g cat-file -e "$TARGET^{commit}" 2>/dev/null; then
+    echo "error: ${TARGET:0:12} is no longer on $remote: run this again"
+    return 1
+  fi
+  if ! g merge-base --is-ancestor HEAD "$TARGET"; then
+    echo "error: $DIR has commits that ${TARGET:0:12} doesn't: update it by hand"
+    return 1
+  fi
+  echo "set: count=$(g rev-list --count "HEAD..$TARGET")"
+  echo "diff:"
+  g --no-pager log --reverse --stat -p "HEAD..$TARGET"
+}
+
+apply() {
+  local missing pkgs m backup="" restart=0
+  exec </dev/null
+  umask 022
+  export DEBIAN_FRONTEND=noninteractive
+  missing=$(missing_packages)
+  if [ -n "$missing" ]; then
+    echo "== installing $missing"
+    read -r -a pkgs <<< "$missing"
+    if ! apt-get update -q || ! apt-get install -y -q "${pkgs[@]}"; then
+      echo "error: apt-get failed"
+      return 1
+    fi
+  fi
+  if [ ! -f "$PORTS" ]; then
+    echo "error: $PORTS is missing: is apache2 installed?"
+    return 1
+  fi
+  for m in $(modules_off); do
+    a2enmod -q "$m" >/dev/null || { echo "error: a2enmod $m failed"; return 1; }
+    echo "  enabled Apache module $m"
+    restart=1
+  done
+  if [ -z "$(listens_8080)" ] || grep -qsE "$LISTEN80" "$PORTS"; then
+    backup=$PORTS.bak-$(date +%Y%m%d-%H%M%S)
+    cp -p -- "$PORTS" "$backup" || { echo "error: could not back up $PORTS"; return 1; }
+    sed -i -E "s/$LISTEN80/# &  # site-hosting: the edge (Traefik) takes :80/" "$PORTS"
+    if [ -z "$(listens_8080)" ]; then
+      printf '\n# site-hosting: Apache answers the edge, on this host only\nListen %s\n' "$LISTEN" >> "$PORTS"
+    fi
+    echo "  ports.conf: Listen $LISTEN, none on :80 (was $backup)"
+    restart=1
+  fi
+  if [ "$restart" = 1 ]; then
+    if ! apache2ctl configtest; then
+      if [ -n "$backup" ]; then cp -p -- "$backup" "$PORTS" && echo "  ports.conf put back from $backup"; fi
+      echo "error: apache2ctl configtest failed, so Apache wasn't restarted"
+      return 1
+    fi
+    systemctl restart apache2 || { echo "error: systemctl restart apache2 failed: see systemctl status apache2"; return 1; }
+    echo "  apache2 restarted"
+  fi
+  if [ ! -e "$DIR" ]; then
+    git clone --quiet -- "$REPO" "$DIR" || { echo "error: git clone $REPO failed"; return 1; }
+    echo "  cloned $REPO into $DIR"
+  elif [ -n "$TARGET" ]; then
+    g merge --ff-only --quiet "$TARGET" || { echo "error: git merge --ff-only in $DIR failed"; return 1; }
+    echo "  updated $DIR"
+  fi
+  echo "  $DIR at $(g log -1 --format='%h %s')"
+  [ -x /usr/bin/rrsync ] ||
+    echo "warn: /usr/bin/rrsync is missing, so every deploy key's gate refuses uploads: rsync 3.2.4 or newer ships it"
+  return 0
+}
+"""
+
+
+def build_server_script(mode: str, *, target: str = "", sudo_password: str | None = None) -> str:
+    """The server step's bash script for ``mode``: inspect, review or apply.
+
+    inspect runs as the login user. review and apply hand the same functions
+    to ``sudo bash -c``, with the password on sudo's stdin when sudo asks for
+    one, or run them directly when the login user is root. ``target`` is the
+    upstream commit the operator was shown: apply fast-forwards to it and no
+    further.
+    """
+    body = "\n".join(
+        [
+            "set -u",
+            f"DIR={shlex.quote(SITE_HOSTING_DIR)}",
+            f"REPO={shlex.quote(SITE_HOSTING_REPO)}",
+            f"TARGET={shlex.quote(target)}",
+            SERVER_SCRIPT_BODY,
+            mode,
+        ]
+    )
+    if mode == "inspect":
+        return body + "\n"
+    eof = f"SERVER_EOF_{secrets.token_hex(8)}"
+    return (
+        "\n".join(
+            [
+                "set -u",
+                f"PASSWORD={shlex.quote(sudo_password or '')}",
+                f"root_script=$(cat <<'{eof}'",
+                body,
+                eof,
+                ")",
+                'if [ "$(id -u)" = 0 ]; then bash -c "$root_script"',
+                'elif sudo -n true 2>/dev/null; then sudo -n -H -- bash -c "$root_script"',
+                "elif [ -n \"$PASSWORD\" ]; then printf '%s\\n' \"$PASSWORD\" | sudo -S -H -p '' -- bash -c \"$root_script\"",
+                'else echo "error: sudo needs a password"; exit 1',
+                "fi",
+            ]
+        )
+        + "\n"
+    )
+
+
+@dataclass
+class ServerReport:
+    """What a server-step script printed: ``set:`` values, status lines, and the rest."""
+
+    values: dict[str, str]
+    lines: list[tuple[str, str]]  # (ok | plan | warn | error, message)
+    other: list[str]  # lines that are none of these (ssh / sudo chatter, failures)
+    diff: str | None  # what follows a "diff:" line
+
+
+def parse_server_report(text: str) -> ServerReport:
+    """Split a server-step script's output into its parts."""
+    report = ServerReport(values={}, lines=[], other=[], diff=None)
+    raw = text.splitlines(keepends=True)
+    for i, line in enumerate(raw):
+        stripped = line.rstrip("\r\n")
+        if stripped == "diff:":
+            report.diff = "".join(raw[i + 1 :])
+            break
+        kind, sep, msg = stripped.partition(": ")
+        if sep and kind == "set":
+            key, _, value = msg.partition("=")
+            report.values[key] = value
+        elif sep and kind in ("ok", "plan", "warn", "error"):
+            report.lines.append((kind, msg))
+        elif stripped:
+            report.other.append(stripped)
+    return report
+
+
+def run_captured_ssh(cmd: list[str], script: str, timeout: int = 300) -> tuple[int, str]:
+    """Run ``script`` through ``cmd`` (an ``ssh ... bash -s``) and return its exit code and output."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=script.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "error: the server didn't answer in time\n"
+    finally:
+        repair_console_output()
+    return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
+
+
+def print_server_lines(report: ServerReport) -> None:
+    """Print a report's status lines, one per line, with a short label."""
+    labels = {"ok": "ok  ", "plan": "todo", "warn": "warn", "error": "FAIL"}
+    for kind, msg in report.lines:
+        print(f"  {labels[kind]}  {msg}")
+
+
+def server_step(
+    args: argparse.Namespace,
+    tools: SshTools,
+    ssh_prefix: list[str],
+    sshopts: list[str],
+    sudo_password: str | None,
+) -> tuple[int, str | None]:
+    """Bring the server's site-hosting side up to date; return (exit code, sudo password).
+
+    Inspects as the login user; with nothing to do, that's all, and no sudo
+    password is asked. Otherwise it shows what it would change and, for an
+    update of /opt/site-hosting, the incoming commits with their diff, then
+    applies everything as root once the operator says yes. Declining leaves
+    the server as it is and returns 0, so the edge deploy goes on.
+    """
+    print(f"\n=== Server: packages, Apache's port, {SITE_HOSTING_DIR} ===")
+    cmd = [*ssh_prefix, tools.ssh, *sshopts, args.ssh_target, "bash", "-s"]
+    rc, out = run_captured_ssh(cmd, build_server_script("inspect"), timeout=120)
+    report = parse_server_report(out)
+    if "uid" not in report.values:
+        print(f"  Couldn't inspect the server (exit {rc}):", file=sys.stderr)
+        for line in report.other or out.splitlines():
+            print(f"    {line}", file=sys.stderr)
+        return 1, sudo_password
+    print_server_lines(report)
+    if any(kind == "error" for kind, _ in report.lines):
+        print("\n  Fix the FAIL lines above, or pass --no-server to deploy the edge alone.", file=sys.stderr)
+        return 1, sudo_password
+    todo = [msg for kind, msg in report.lines if kind == "plan"]
+    if not todo:
+        print("  Nothing to do.")
+        return 0, sudo_password
+
+    if report.values["uid"] != "0" and report.values.get("sudo") != "nopass" and not sudo_password:
+        try:
+            sudo_password = getpass.getpass(f"\n  sudo password for {args.ssh_target}: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\n  No sudo password: server left as it is.", file=sys.stderr)
+            return 1, None
+
+    upstream = report.values.get("upstream", "")
+    if upstream:
+        rc, out = run_captured_ssh(cmd, build_server_script("review", target=upstream, sudo_password=sudo_password))
+        review = parse_server_report(out)
+        if rc != 0 or review.diff is None:
+            print(f"  Couldn't fetch the update into {SITE_HOSTING_DIR} (exit {rc}):", file=sys.stderr)
+            for kind, msg in review.lines:
+                print(f"    {kind}: {msg}", file=sys.stderr)
+            for line in review.other:
+                print(f"    {line}", file=sys.stderr)
+            return 1, sudo_password
+        count = review.values.get("count", "?")
+        print(
+            f"\n  The update brings {count} commit(s) to {SITE_HOSTING_DIR}, whose scripts run as root."
+            "\n  Read them before you say yes" + (" (q leaves the pager)." if sys.stdout.isatty() else ":")
+        )
+        if sys.stdout.isatty():
+            pydoc.pager(review.diff)
+        else:
+            print(review.diff)
+        print("\n  To do:")
+        for msg in todo:
+            print(f"    - {msg}")
+
+    if not ask_yes(f"\nApply these changes on {args.ssh_target}?", default=False):
+        print("  Server left as it is.")
+        return 0, sudo_password
+    print()
+    rc = run_streaming_ssh(cmd, build_server_script("apply", target=upstream, sudo_password=sudo_password))
+    if rc != 0:
+        print(f"\n  The server step failed (exit {rc}): see the lines above.", file=sys.stderr)
+        return 1, sudo_password
+    print("  Server step done.")
+    return 0, sudo_password
+
+
 def build_unified_deploy_script(
     *,
     remote_dir: str,
@@ -1603,6 +2126,16 @@ def main() -> int:
         help="skip interview; keep the remote .env and dynamic/routes.yml as-is. "
         "Only docker-compose.yml and README.md are pushed.",
     )
+    parser.add_argument(
+        "--no-server",
+        action="store_true",
+        help=f"skip the server step (packages, Apache's modules and port, {SITE_HOSTING_DIR}); deploy the edge alone",
+    )
+    parser.add_argument(
+        "--server-only",
+        action="store_true",
+        help="set up key login and run the server step, then stop: no edge deploy",
+    )
     parser.add_argument("--no-up", action="store_true", help="skip 'docker compose up -d' on the remote")
     parser.add_argument("--no-logs", action="store_true", help="don't tail traefik logs after bring-up")
     parser.add_argument(
@@ -1659,6 +2192,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.env_file is not None and not args.env_file.exists():
         parser.error(f"--env-file {args.env_file} does not exist")
+    if args.server_only and (args.no_server or args.render_only is not None):
+        parser.error("--server-only does not go with --no-server or --render-only")
 
     if args.render_only is not None:
         print(f"\nRendering edge files into {args.render_only} (no SSH)\n")
@@ -1705,6 +2240,17 @@ def main() -> int:
     password_file: str | None = None
     sudo_password: str | None = None
     use_master = False
+
+    # Key login first: every later step, and every later run, then needs no
+    # SSH password. Declining keeps the password paths below.
+    if needs_password and ask_yes(
+        f"  Key login to {args.ssh_target} doesn't work yet. Set it up now?", default=True
+    ):
+        key_login = setup_key_login(tools, args.ssh_target, args.identity, args.port)
+        if key_login is None:
+            return 1
+        args.identity, sudo_password = key_login
+        needs_password = False
 
     if not needs_password:
         print("  Key / agent auth works - no password prompts expected.\n")
@@ -1779,6 +2325,12 @@ def main() -> int:
     sshopts = DEFAULT_SSH_OPTS + direct_mux_opts + ssh_args(args.identity, args.port)
 
     try:
+        if not args.no_server:
+            rc, sudo_password = server_step(args, tools, ssh_prefix, sshopts, sudo_password)
+            if rc != 0:
+                return rc
+        if args.server_only:
+            return 0
         return _deploy(
             args,
             tools,

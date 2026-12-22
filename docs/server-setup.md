@@ -4,6 +4,8 @@ This assumes Debian or Ubuntu with Apache 2.4 (the `/etc/apache2` layout and `a2
 
 ## Once per server
 
+From your machine, `python edge/deploy.py user@host --server-only` does steps 1 to 3 below over SSH. It also sets up key login first if you don't have it yet. It lists what it would change and asks before it changes anything. Run it again whenever you like: on a server that is set up it changes nothing, and when this repo has new commits it shows them, with their diff, before it updates `/opt/site-hosting`. Without `--server-only` it goes on to deploy the edge ([edge/README.md](../edge/README.md)). By hand:
+
 ### 1. Apache modules and port
 
 ```bash
@@ -20,7 +22,13 @@ The repo is public, so a plain clone works:
 sudo git clone https://github.com/iva2k/site-hosting.git /opt/site-hosting
 ```
 
-Update it later with `sudo git -C /opt/site-hosting pull`. Keep the clone root-owned, because the scripts run as root.
+Keep the clone root-owned, because the scripts run as root. To update it, read what's coming before you merge it (or let `edge/deploy.py` show you):
+
+```bash
+sudo git -C /opt/site-hosting fetch
+sudo git -C /opt/site-hosting log -p HEAD..origin/main
+sudo git -C /opt/site-hosting merge --ff-only origin/main
+```
 
 ### 3. rsync and rrsync
 

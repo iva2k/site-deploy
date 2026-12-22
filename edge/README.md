@@ -31,13 +31,19 @@ Each LAN target listens on plain HTTP at `:8080`. Traefik terminates TLS at the 
 
 ### Option A - Remote deploy via [`deploy.py`](deploy.py) (recommended)
 
-Run the helper from your workstation; it interviews you for the site-specific values, renders a patched copy of these files in memory, and pushes them to the edge host over SSH:
+Run the helper from your workstation. It sets up the server, then interviews you for the site-specific values, renders a patched copy of these files in memory, and pushes them to the edge host over SSH:
 
 ```bash
 python edge/deploy.py user@edge-host
 # or, if your ~/.ssh/config has a host alias:
 python edge/deploy.py edge-host
 ```
+
+Before the edge, it sets up what the server needs, so the same command takes a fresh Debian or Ubuntu server all the way. Each step checks first, so on a server that is already set up it changes nothing and asks nothing:
+
+1. **Key login.** If logging in with a key doesn't work yet, it offers to set it up: it makes `~/.ssh/id_ed25519` (or the `-i` key) if it's missing, then adds the public key to the server's `~/.ssh/authorized_keys` using your password, once. Later runs log in with the key.
+2. **The server step** (`--no-server` skips it). It installs the packages that are missing (`apache2 git rsync python3 ca-certificates`) and enables the Apache modules sites use (`rewrite remoteip deflate expires`). It moves Apache behind the edge: `Listen 127.0.0.1:8080` in `ports.conf`, and its `Listen 80` commented out (with a backup next to the file, restored if `configtest` fails). Then it clones this repo into `/opt/site-hosting`, or updates that clone after you have read the incoming commits and their diff. It lists what it would change and asks before it changes anything; your sudo password is asked only then. It stops on a clone that has local changes, isn't root-owned, or has diverged.
+3. **The edge**, as below (`--server-only` stops before it).
 
 Useful flags:
 
@@ -46,6 +52,8 @@ Useful flags:
 | `--remote-dir <path>`    | Install location on the server (default `~/site-edge`).                       |
 | `-i <key>` / `-p <port>` | SSH identity / port overrides (forwarded to ssh).                             |
 | `--reuse`                | Skip interview; keep remote `.env` and `routes.yml`. Pushes compose + README. |
+| `--no-server`            | Skip the server step; deploy the edge alone.                                  |
+| `--server-only`          | Set up key login and run the server step, then stop.                          |
 | `--no-up`                | Push files only; don't run `docker compose up -d`.                            |
 | `--no-logs`              | Bring up the stack but don't tail Traefik logs.                               |
 | `--no-multiplex`         | Disable SSH connection multiplexing (one auth prompt per ssh command).        |
