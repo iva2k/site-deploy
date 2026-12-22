@@ -61,7 +61,7 @@ EOF
 die()  { echo "$prog: $*" >&2; exit 1; }
 warn() { echo "$prog: warning: $*" >&2; }
 say()  { printf '\n==> %s\n' "$*"; }
-need() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
+need() { if [ $# -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi; }
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -103,8 +103,11 @@ else
   if [ "$gate_owner" != root ] || (( (8#$gate_mode & 8#022) != 0 )); then
     die "$gate must be owned by root and writable only by root"
   fi
-  [[ $gate$site_dir =~ ^[A-Za-z0-9/._-]+$ ]] ||
-    die "can't name '$gate $site_dir' in a key: only letters, digits and . _ - / (or use --no-gate)"
+  [[ $gate =~ ^[A-Za-z0-9/._-]+$ ]] ||
+    die "can't name '$gate' in a key: only letters, digits and . _ - / (or use --no-gate)"
+  # The same test the gate applies to its argument and to every path it is sent.
+  [[ $site_dir =~ ^(/[A-Za-z0-9._-]+)+$ && /$site_dir/ != */./* && /$site_dir/ != */../* ]] ||
+    die "the gate can't confine a key to '$site_dir': give --root as a plain path, with letters, digits and . _ -, and no //, . or .. (or use --no-gate)"
   key_opts="restrict,command=\"$gate $site_dir\""
 fi
 # Commands below run as the deploy user, who may not be able to read the
@@ -122,6 +125,14 @@ else
 fi
 group=$(id -gn "$user")
 home=$(getent passwd "$user" | cut -d: -f6)
+# A home at or under the site directory would put ~/.ssh and the shell's
+# dotfiles in reach of every upload, past the gate. useradd never does this;
+# an existing account (--user) might.
+real_home=$(realpath -m -- "$home")
+real_site=$(realpath -m -- "$site_dir")
+if [ "$real_home" = "$real_site" ] || [[ $real_home == "$real_site"/* ]]; then
+  die "$user's home $home is $site_dir or inside it, so a deploy could rewrite its ~/.ssh; pick another --user"
+fi
 [ "$group" != "$web_group" ] ||
   die "$user has $web_group as its primary group, which would let it read every site"
 if grep -qx -- "$web_group" <<< "$(id -nG "$user" | tr ' ' '\n')"; then

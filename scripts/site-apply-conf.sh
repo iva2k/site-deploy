@@ -42,7 +42,7 @@ EOF
 die()  { echo "$prog: $*" >&2; exit 1; }
 warn() { echo "$prog: warning: $*" >&2; }
 say()  { printf '\n==> %s\n' "$*"; }
-need() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
+need() { if [ $# -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi; }
 
 while [ $# -gt 0 ]; do
   case $1 in

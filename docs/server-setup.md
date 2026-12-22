@@ -156,8 +156,7 @@ Without the gate, a key with `restrict` alone can run any command as the deploy 
 - **`--no-gate`:** leaves an existing key as it is, and gives a new key `restrict` alone. Use it only for a key that must do more than deploy.
 - **A key that may have leaked:** the gate can't undo what the key did before it had one. Rotate the key (`--new-key`), and look over the deploy user's home directory (`~/.ssh`, `~/.bashrc`, `~/.profile`), which a key without the gate could change.
 - **A change to the workflow** that runs other commands on the server needs the same change in the gate, or the gate refuses those commands.
-
-## Remove a site
+- **The deploy user's home** must lie outside the site directory, or an upload could rewrite its `~/.ssh` and get past the gate. A user `site-setup.sh` creates has its home in `/home`; for an existing account given with `--user`, the script checks this and stops.
 
 ## Remove a site
 
