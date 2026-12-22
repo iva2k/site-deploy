@@ -27,7 +27,7 @@ public-key auth.
 
 Usage:
     python deploy.py user@edge-host
-    python deploy.py user@edge-host --remote-dir ~/site-edge --no-up
+    python deploy.py user@edge-host --remote-dir '~/site-edge' --no-up  # quote ~ for the server
     python deploy.py edge-host -i ~/.ssh/id_ed25519 -p 2222
     python deploy.py edge-host --reuse                 # keep remote .env / routes.yml
     python deploy.py edge-host --no-multiplex          # one prompt per command
@@ -1873,9 +1873,10 @@ def build_unified_deploy_script(
          ``files`` overwrites, owner-only. A failed copy exits 20 before any
          upload.
       4. File uploads via base64 heredocs (no rsync / scp needed,
-         everything goes through the existing ssh stdin pipe). ``.env`` and
-         its backups end up mode 600, also when an older deploy left them
-         readable.
+         everything goes through the existing ssh stdin pipe). A remote
+         directory that can't be made or entered exits 21 before any upload.
+         ``.env`` and its backups are made mode 600 first, also when an
+         older deploy left them readable.
       5. ``docker compose up -d`` (unless ``no_up``).
       6. Post-launch: container status, port mappings, host listeners,
          HTTP probes, recent traefik log entries.
@@ -2008,13 +2009,23 @@ def build_unified_deploy_script(
 
     # ---- file uploads via base64 heredocs ----
     add('echo "=== push files (base64 over the existing ssh) ==="')
-    add('eval mkdir -p "$REMOTE_DIR" "$REMOTE_DIR/dynamic"')
-    add('eval cd "$REMOTE_DIR"')
+    # Without this check a directory that can't be made or entered sends the
+    # files, .env included, to the login directory instead.
+    add(
+        'eval mkdir -p "$REMOTE_DIR" "$REMOTE_DIR/dynamic" && eval cd "$REMOTE_DIR" || '
+        '{ echo "  FAIL: could not create or enter $REMOTE_DIR"; exit 21; }'
+    )
+    # Overwriting a file keeps its mode, and older deploys left .env and its
+    # backups 0644 or 0664: tighten them on every deploy, pushed or not, and
+    # before the push, so new contents never sit in a readable file.
+    add("for f in .env .env.bak-*; do")
+    add('    if [ -f "$f" ]; then chmod 600 "$f" || echo "  WARN: could not chmod 600 $f"; fi')
+    add("done")
     for relpath, content in files:
         content_b64 = base64.b64encode(content).decode("ascii")
         eof = f"EDGE_EOF_{secrets.token_hex(8)}"
         # .env holds the DNS provider's API key and the dashboard's credentials:
-        # a new one is created owner-only (an existing one keeps its mode; see below).
+        # a new one is created owner-only (an existing one was made so above).
         decode = f"base64 -d > {shlex.quote(relpath)}"
         if relpath == ".env":
             decode = f"(umask 077 && {decode})"
@@ -2023,11 +2034,6 @@ def build_unified_deploy_script(
         add(content_b64)
         add(eof)
         add(f'echo "  pushed {relpath} ($(wc -c < {shlex.quote(relpath)}) bytes)"')
-    # Overwriting a file keeps its mode, and older deploys left .env and its
-    # backups 0644 or 0664: tighten them on every deploy, pushed or not.
-    add("for f in .env .env.bak-*; do")
-    add('    if [ -f "$f" ]; then chmod 600 "$f" || echo "  WARN: could not chmod 600 $f"; fi')
-    add("done")
     add("")
 
     # ---- compose up ----
@@ -2092,7 +2098,11 @@ def main() -> int:
     """Entry point: parse args, discover tools, set up multiplex master, deploy."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("ssh_target", help="SSH destination, e.g. user@edge-host or host alias from ~/.ssh/config")
-    parser.add_argument("--remote-dir", default="~/site-edge", help="remote directory (default: %(default)s)")
+    parser.add_argument(
+        "--remote-dir",
+        default="~/site-edge",
+        help="remote directory, relative to the remote home or with a quoted ~ (default: %(default)s)",
+    )
     parser.add_argument("-i", "--identity", help="SSH private key file")
     parser.add_argument("-p", "--port", type=int, help="SSH port")
     parser.add_argument(
@@ -2617,6 +2627,14 @@ def _deploy(
         print(
             "\n  A remote file could not be backed up, so nothing was pushed.\n"
             f"  Check free space and permissions in {args.remote_dir} on the remote.",
+            file=sys.stderr,
+        )
+        return 1
+    if rc == 21:
+        print(
+            f"\n  The remote directory {args.remote_dir} could not be created or entered, so nothing was pushed.\n"
+            "  Check the path and its permissions. A leading ~ must reach the server unexpanded:\n"
+            "  quote it (--remote-dir '~/dir'), or give a path relative to the remote home (--remote-dir dir).",
             file=sys.stderr,
         )
         return 1

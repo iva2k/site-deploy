@@ -43,7 +43,7 @@ Useful flags:
 
 | Flag                     | Purpose                                                                       |
 | :----------------------- | :---------------------------------------------------------------------------- |
-| `--remote-dir <path>`    | Install location on the server (default `~/site-edge`).                    |
+| `--remote-dir <path>`    | Install location on the server (default `~/site-edge`).                       |
 | `-i <key>` / `-p <port>` | SSH identity / port overrides (forwarded to ssh).                             |
 | `--reuse`                | Skip interview; keep remote `.env` and `routes.yml`. Pushes compose + README. |
 | `--no-up`                | Push files only; don't run `docker compose up -d`.                            |
@@ -54,7 +54,7 @@ Useful flags:
 | `--env-file <file>`      | Local `.env` with provider secrets, merged into the pushed `.env`. Default: `.env` next to `deploy.py`. |
 | `--render-only <dir>`    | Write the rendered `docker-compose.yml` and `dynamic/routes.yml` into `<dir>` and stop: no SSH. Diff them against the server before a deploy. |
 
-**An install in another directory** (older versions of `deploy.py` had a different default) keeps working: pass its directory with `--remote-dir` on every deploy. The directory's name is the compose project's name, so a deploy to the new default would start a second stack beside it, with a new, empty certificate volume that requests every certificate again. While the old stack runs, that deploy stops at the port check (`:80` / `:443` held by another Traefik); once it is stopped, nothing does.
+**An install in another directory** (older versions of `deploy.py` had a different default) keeps working: pass its directory with `--remote-dir` on every deploy. Quote a leading `~` (`--remote-dir '~/old-edge'`), or the local shell expands it to a local path; a path relative to the remote home (`--remote-dir old-edge`) works too. A deploy that can't create or enter the directory stops before it pushes anything. The directory's name is the compose project's name, so a deploy to the new default would start a second stack beside it, with a new, empty certificate volume that requests every certificate again. While the old stack runs, that deploy stops at the port check (`:80` / `:443` held by another Traefik); once it is stopped, nothing does.
 
 ### Tooling discovery
 
