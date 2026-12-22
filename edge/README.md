@@ -45,6 +45,10 @@ Before the edge, it sets up what the server needs, so the same command takes a f
 2. **The server step** (`--no-server` skips it). It installs the packages that are missing (`apache2 git rsync python3 ca-certificates`) and enables the Apache modules sites use (`rewrite remoteip deflate expires`). It moves Apache behind the edge: `Listen 127.0.0.1:8080` in `ports.conf`, and its `Listen 80` commented out (with a backup next to the file, restored if `configtest` fails). Then it clones this repo into `/opt/site-hosting`, or updates that clone after you have read the incoming commits and their diff. It lists what it would change and asks before it changes anything; your sudo password is asked only then. It stops on a clone that has local changes, isn't root-owned, or has diverged.
 3. **The edge**, as below (`--server-only` stops before it).
 
+**Every server at once.** A deploy to a named server that succeeds records it in `edge/servers.json`, together with the options it ran with: `-p`, `-i`, `--remote-dir`, `--config`, `--env-file`, `--reuse` and `--no-server`. Then a bare `python edge/deploy.py` deploys every recorded server in turn, each with its own options. It lists them and asks once, skips the live log, carries on past a server that fails, and ends with a summary. A server recorded without a config gets `--reuse`, so its `.env` and `routes.yml` stay as they are: a bare run never starts the interview. Flags you add to the bare command, such as `--no-server` or `--recreate`, apply to every server. Per-server options (`-i`, `-p`, `--remote-dir`, `--config`, `--env-file`) are refused there: deploy that server by name with the new value instead, which updates its record. `--list` shows the records; `user@host --forget` drops one.
+
+`servers.json` holds no secrets. The key, config and `.env` are recorded as paths, never their contents, and no password (SSH or sudo) is written anywhere. It names your servers, so it's gitignored.
+
 Useful flags:
 
 | Flag                     | Purpose                                                                       |
@@ -54,6 +58,8 @@ Useful flags:
 | `--reuse`                | Skip interview; keep remote `.env` and `routes.yml`. Pushes compose + README. |
 | `--no-server`            | Skip the server step; deploy the edge alone.                                  |
 | `--server-only`          | Set up key login and run the server step, then stop.                          |
+| `--list`                 | List the servers in `servers.json`, which a bare `deploy.py` deploys.         |
+| `--forget`               | Remove the target from `servers.json`.                                        |
 | `--no-up`                | Push files only; don't run `docker compose up -d`.                            |
 | `--no-logs`              | Bring up the stack but don't tail Traefik logs.                               |
 | `--no-multiplex`         | Disable SSH connection multiplexing (one auth prompt per ssh command).        |

@@ -4,3 +4,5 @@ config.toml
 config.yaml
 config.yml
 config.yaml.bak-*
+servers.json
+servers.json.tmp

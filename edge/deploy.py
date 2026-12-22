@@ -38,7 +38,10 @@ ssh call regardless. For zero prompts on any platform, use ssh-agent +
 public-key auth.
 
 Usage:
-    python deploy.py user@edge-host
+    python deploy.py user@edge-host                    # recorded in servers.json once it succeeds
+    python deploy.py                                   # every recorded server, each with its own options
+    python deploy.py --list                            # the recorded servers
+    python deploy.py user@edge-host --forget           # stop deploying it with a bare deploy.py
     python deploy.py user@edge-host --server-only      # key login and the server step, no edge
     python deploy.py user@edge-host --no-server        # the edge alone
     python deploy.py user@edge-host --remote-dir '~/site-edge' --no-up  # quote ~ for the server
@@ -70,11 +73,20 @@ import sys
 import tempfile
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
+
+# The servers this checkout has deployed: a deploy by name that succeeds is
+# recorded here, with the options it ran with, and a bare deploy.py deploys
+# them all again. A record holds no secret: names, options and the paths of
+# the key, config and .env files, never their contents, and no password.
+# It names your servers and paths, so it's gitignored.
+SERVERS_FILE = HERE / "servers.json"
+DEFAULT_REMOTE_DIR = "~/site-edge"
 
 DESCRIPTION = (__doc__ or "Deploy the LAN edge Traefik stack.").splitlines()[0]
 
@@ -2109,14 +2121,187 @@ def build_unified_deploy_script(
     return "\n".join(lines) + "\n"
 
 
+# ---- the servers this checkout deploys -------------------------------------
+
+
+def load_servers() -> list[dict]:
+    """The records in SERVERS_FILE, oldest first; none when it doesn't exist."""
+    if not SERVERS_FILE.exists():
+        return []
+    try:
+        data = json.loads(SERVERS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"Can't read {SERVERS_FILE}: {e}") from None
+    servers = data.get("servers") if isinstance(data, dict) else None
+    if not isinstance(servers, list) or not all(isinstance(s, dict) and s.get("target") for s in servers):
+        raise SystemExit(f'{SERVERS_FILE} isn\'t a list of servers ({{"servers": [{{"target": ...}}, ...]}})')
+    return servers
+
+
+def save_servers(servers: list[dict]) -> None:
+    """Write SERVERS_FILE, replacing it in one step."""
+    tmp = SERVERS_FILE.with_name(SERVERS_FILE.name + ".tmp")
+    tmp.write_text(json.dumps({"servers": servers}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, SERVERS_FILE)
+
+
+def describe_server(rec: dict) -> str:
+    """One line: where a recorded server is and how a bare deploy.py deploys it."""
+    target = rec["target"] + (f" -p {rec['port']}" if rec.get("port") else "")
+    parts = [target, f"dir {rec.get('remote_dir') or DEFAULT_REMOTE_DIR}"]
+    if rec.get("config"):
+        parts.append(f"config {rec['config']}")
+    if rec.get("reuse") or not rec.get("config"):
+        parts.append("--reuse (keeps its .env and routes.yml)")
+    if rec.get("no_server"):
+        parts.append("--no-server")
+    return "  ".join(parts)
+
+
+def absolute(p: str | Path | None) -> str | None:
+    """``p`` as an absolute path, for a record that works from any directory."""
+    return str(Path(p).expanduser().resolve()) if p else None
+
+
+def record_server(args: argparse.Namespace) -> None:
+    """Add or update the record of a server just deployed by name.
+
+    The fields are listed here, one by one, and none is a secret: the key,
+    config and .env go in as paths, and passwords (SSH or sudo) never do.
+    """
+    servers = load_servers()
+    old = next((s for s in servers if s["target"] == args.ssh_target), None)
+    now = datetime.now().isoformat(timespec="seconds")
+    rec = {
+        "target": args.ssh_target,
+        "port": args.port,
+        "identity": absolute(args.identity),
+        "remote_dir": args.remote_dir,
+        "config": absolute(args.config),
+        "env_file": absolute(args.env_file),
+        "reuse": bool(args.reuse),
+        "no_server": bool(args.no_server),
+        "added": old.get("added", now) if old else now,
+        "last_deploy": now,
+    }
+    if old:
+        servers[servers.index(old)] = rec
+    else:
+        servers.append(rec)
+    save_servers(servers)
+    if not old:
+        print(f"\n  Recorded {args.ssh_target} in {SERVERS_FILE}: a bare deploy.py deploys it again.")
+
+
+def list_servers() -> int:
+    """Print the recorded servers."""
+    servers = load_servers()
+    if not servers:
+        print(f"No servers recorded in {SERVERS_FILE}. A deploy by name that succeeds records its server.")
+        return 0
+    print(f"Servers in {SERVERS_FILE}, which a bare deploy.py deploys:")
+    for rec in servers:
+        print(f"  {describe_server(rec)}  (last deploy {rec.get('last_deploy', '?')})")
+    return 0
+
+
+def forget_server(target: str) -> int:
+    """Remove ``target``'s record."""
+    servers = load_servers()
+    kept = [s for s in servers if s["target"] != target]
+    if len(kept) == len(servers):
+        print(f"{target} isn't recorded in {SERVERS_FILE}.", file=sys.stderr)
+        return 1
+    save_servers(kept)
+    print(f"Forgot {target}: a bare deploy.py no longer deploys it.")
+    return 0
+
+
+def deploy_all(args: argparse.Namespace) -> int:
+    """Deploy every recorded server in turn, each with its recorded options.
+
+    Flags given with the bare command (--no-server, --reuse, --recreate,
+    --server-only ...) apply to every server. A server recorded without a
+    config is deployed with --reuse, so its .env and routes.yml stay as they
+    are; the interview never runs here. The live log tail is skipped, and a
+    server that fails doesn't stop the others.
+    """
+    servers = load_servers()
+    if not servers:
+        print(
+            f"No servers recorded in {SERVERS_FILE} yet. Deploy one by name first:\n"
+            "  python edge/deploy.py user@host\n"
+            "A deploy that succeeds records its server, and a bare deploy.py deploys them all.",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"\nServers in {SERVERS_FILE}:")
+    for i, rec in enumerate(servers, 1):
+        print(f"  {i}. {describe_server(rec)}")
+    if not ask_yes(f"\nDeploy to {'it' if len(servers) == 1 else f'all {len(servers)}'}?", default=False):
+        print("Nothing deployed.")
+        return 1
+
+    results: list[tuple[str, str]] = []
+    for i, rec in enumerate(servers, 1):
+        target = rec["target"]
+        print(f"\n{'=' * 72}\n[{i}/{len(servers)}] {target}\n{'=' * 72}")
+        missing = [p for p in (rec.get("identity"), rec.get("config"), rec.get("env_file")) if p and not Path(p).exists()]
+        if missing:
+            print(f"  Skipped: {', '.join(missing)} no longer exists. Deploy it by name to record new paths.")
+            results.append((target, "skipped: " + ", ".join(missing) + " missing"))
+            continue
+        one = argparse.Namespace(**vars(args))
+        one.ssh_target = target
+        one.port = rec.get("port")
+        one.identity = rec.get("identity")
+        one.remote_dir = rec.get("remote_dir") or DEFAULT_REMOTE_DIR
+        one.config = Path(rec["config"]) if rec.get("config") else None
+        one.no_config_autodetect = one.config is None
+        one.env_file = Path(rec["env_file"]) if rec.get("env_file") else None
+        one.reuse = args.reuse or bool(rec.get("reuse")) or one.config is None
+        one.no_server = args.no_server or bool(rec.get("no_server"))
+        one.no_logs = True
+        try:
+            rc = deploy_one(one)
+        except SystemExit as e:
+            if e.code not in (None, 0) and not isinstance(e.code, int):
+                print(e.code, file=sys.stderr)
+            rc = e.code if isinstance(e.code, int) else 1
+        if rc == 0 and not one.server_only:
+            # Key login may have been set up just now, with a new key.
+            rec.update(identity=absolute(one.identity), last_deploy=datetime.now().isoformat(timespec="seconds"))
+            save_servers(servers)
+        results.append((target, "ok" if rc == 0 else f"FAILED (exit {rc})"))
+
+    print(f"\n{'=' * 72}\nDeployed {len(servers)} server(s):")
+    for target, outcome in results:
+        print(f"  {target}: {outcome}")
+    return 0 if all(outcome == "ok" for _, outcome in results) else 1
+
+
 def main() -> int:
     """Entry point: parse args, discover tools, set up multiplex master, deploy."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
-    parser.add_argument("ssh_target", help="SSH destination, e.g. user@edge-host or host alias from ~/.ssh/config")
+    parser.add_argument(
+        "ssh_target",
+        nargs="?",
+        help="SSH destination, e.g. user@edge-host or host alias from ~/.ssh/config. "
+        f"Leave it out to deploy every server recorded in {SERVERS_FILE.name}",
+    )
     parser.add_argument(
         "--remote-dir",
-        default="~/site-edge",
-        help="remote directory, relative to the remote home or with a quoted ~ (default: %(default)s)",
+        help=f"remote directory, relative to the remote home or with a quoted ~ (default: {DEFAULT_REMOTE_DIR})",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help=f"list the servers recorded in {SERVERS_FILE.name}, which a bare deploy.py deploys, and stop",
+    )
+    parser.add_argument(
+        "--forget",
+        action="store_true",
+        help=f"remove the target from {SERVERS_FILE.name}, so a bare deploy.py no longer deploys it, and stop",
     )
     parser.add_argument("-i", "--identity", help="SSH private key file")
     parser.add_argument("-p", "--port", type=int, help="SSH port")
@@ -2195,6 +2380,40 @@ def main() -> int:
     if args.server_only and (args.no_server or args.render_only is not None):
         parser.error("--server-only does not go with --no-server or --render-only")
 
+    if args.list:
+        return list_servers()
+    if args.ssh_target is None:
+        if args.forget or args.render_only is not None:
+            parser.error("--forget and --render-only need a target")
+        per_server = [
+            flag
+            for flag, value in (
+                ("-i", args.identity),
+                ("-p", args.port),
+                ("--remote-dir", args.remote_dir),
+                ("--config", args.config),
+                ("--env-file", args.env_file),
+            )
+            if value is not None
+        ]
+        if per_server:
+            parser.error(
+                f"{', '.join(per_server)}: each server keeps its own in {SERVERS_FILE.name}; "
+                "to change one, deploy that server by name with the new value"
+            )
+        return deploy_all(args)
+    if args.forget:
+        return forget_server(args.ssh_target)
+    if args.remote_dir is None:
+        args.remote_dir = DEFAULT_REMOTE_DIR
+    rc = deploy_one(args)
+    if rc == 0 and args.render_only is None and not args.server_only:
+        record_server(args)
+    return rc
+
+
+def deploy_one(args: argparse.Namespace) -> int:
+    """Deploy one server: key login, the server step, then the edge."""
     if args.render_only is not None:
         print(f"\nRendering edge files into {args.render_only} (no SSH)\n")
     else:
@@ -2203,10 +2422,12 @@ def main() -> int:
     # Config resolution: explicit --config wins (and errors on missing); else
     # auto-detect config.{yaml,yml,toml,json} next to this script. The names
     # are .gitignored, so a present file means "use me" - picking it up
-    # silently would be too magical, so we print a banner.
+    # silently would be too magical, so we print a banner. A recorded server
+    # deployed without a config gets none (no_config_autodetect), so a config
+    # added since, meant for another server, can't reach it.
     config: dict = {}
     config_path: Path | None = args.config
-    if config_path is None:
+    if config_path is None and not getattr(args, "no_config_autodetect", False):
         for name in ("config.yaml", "config.yml", "config.toml", "config.json"):
             candidate = HERE / name
             if candidate.exists():
@@ -2218,6 +2439,8 @@ def main() -> int:
         if args.config is not None:
             print(f"  Loaded config: {config_path}")
         print()
+    # Recorded with the server, so a bare deploy.py uses the same config.
+    args.config = config_path
 
     if args.render_only is not None:
         return _deploy(args, None, [], [], sudo_password=None, config=config)
