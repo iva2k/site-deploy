@@ -25,7 +25,14 @@ Each LAN target listens on plain HTTP at `:8080`. Traefik terminates TLS at the 
 
   Every hostname that gets its cert over HTTP-01 must resolve to this IP, including each `apache.domains` entry and its `www.` SAN. List a parked or forwarded domain only after its DNS points here; until then its challenge fails each time Traefik starts.
 * **LAN target IPs**: pin the laptop and desktop to stable LAN addresses (DHCP reservation, static IP, or mDNS hostname like `laptop.local`).
-* **Docker** on the edge host.
+* **Docker** and its compose plugin on the edge host. `deploy.py` sets up the rest of the server, but not these: without them the edge deploy stops at `docker missing` and prints how to install them. On any Linux, Docker's own script installs both:
+
+  ```bash
+  curl -fsSL https://get.docker.com | sh
+  sudo usermod -aG docker $USER    # takes effect at the next login, so at the next deploy
+  ```
+
+  On Ubuntu 22.04 and newer, the distro's packages work too: `sudo apt-get install -y docker.io docker-compose-v2`.
 
 ## Setup
 
@@ -39,13 +46,13 @@ python edge/deploy.py user@edge-host
 python edge/deploy.py edge-host
 ```
 
-Before the edge, it sets up what the server needs, so the same command takes a fresh Debian or Ubuntu server all the way. Each step checks first, so on a server that is already set up it changes nothing and asks nothing:
+Before the edge, it sets up what the server needs, so the same command takes a fresh Debian or Ubuntu server all the way but for one thing: Docker and its compose plugin, which you install first ([Prerequisites](#prerequisites)). It logs in as a user who can sudo, or as root. Each step checks first, so on a server that is already set up it changes nothing and asks nothing:
 
 1. **Key login.** If logging in with a key doesn't work yet, it offers to set it up: it makes `~/.ssh/id_ed25519` (or the `-i` key) if it's missing, then adds the public key to the server's `~/.ssh/authorized_keys` using your password, once. Later runs log in with the key.
 2. **The server step** (`--no-server` skips it). It installs the packages that are missing (`apache2 git rsync python3 ca-certificates`) and enables the Apache modules sites use (`rewrite remoteip deflate expires`). It moves Apache behind the edge: `Listen 127.0.0.1:8080` in `ports.conf`, and its `Listen 80` commented out (with a backup next to the file, restored if `configtest` fails). Then it clones this repo into `/opt/site-hosting`, or updates that clone after you have read the incoming commits and their diff. It lists what it would change and asks before it changes anything; your sudo password is asked only then. It stops on a clone that has local changes, isn't root-owned, or has diverged.
 3. **The edge**, as below (`--server-only` stops before it).
 
-**Every server at once.** A deploy to a named server that succeeds records it in `edge/servers.json`, together with the options it ran with: `-p`, `-i`, `--remote-dir`, `--config`, `--env-file`, `--reuse` and `--no-server`. Then a bare `python edge/deploy.py` deploys every recorded server in turn, each with its own options. It lists them and asks once, skips the live log, carries on past a server that fails, and ends with a summary. A server recorded without a config gets `--reuse`, so its `.env` and `routes.yml` stay as they are: a bare run never starts the interview. Flags you add to the bare command, such as `--no-server` or `--recreate`, apply to every server. Per-server options (`-i`, `-p`, `--remote-dir`, `--config`, `--env-file`) are refused there: deploy that server by name with the new value instead, which updates its record. `--list` shows the records; `user@host --forget` drops one.
+**Every server at once.** A deploy to a named server that succeeds records it in `edge/servers.json`, together with the options it ran with: `-p`, `-i`, `--remote-dir`, `--config`, `--env-file`, `--reuse` and `--no-server`. Then a bare `python edge/deploy.py` deploys every recorded server in turn, each with its own options. It lists them and asks once, skips the live log, carries on past a server that fails, and ends with a summary. It skips a server recorded without a config (one deployed through the interview, or with `--reuse` and no config), and `--list` and the summary say so: a bare run never starts the interview, and `--reuse` without the config would break that server's edge (see `--reuse` below). Deploy such a server by name once with `--config <file>`, and later bare runs include it. Flags you add to the bare command, such as `--no-server` or `--recreate`, apply to every server. Per-server options (`-i`, `-p`, `--remote-dir`, `--config`, `--env-file`) are refused there: deploy that server by name with the new value instead, which updates its record. `--list` shows the records; `user@host --forget` drops one.
 
 `servers.json` holds no secrets. The key, config and `.env` are recorded as paths, never their contents, and no password (SSH or sudo) is written anywhere. It names your servers, so it's gitignored.
 

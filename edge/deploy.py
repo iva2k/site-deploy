@@ -2,7 +2,11 @@
 # edge/deploy.py
 """Set up a site-hosting server over SSH and deploy its edge (Traefik).
 
-From zero, a plain ``deploy.py user@host`` does every step on the server:
+From a fresh Debian or Ubuntu server, a plain ``deploy.py user@host`` does
+every step but one: Docker and its compose plugin, which you install first
+(edge/README.md, "Prerequisites"). Without them the edge deploy stops at
+"docker missing" and prints DOCKER_INSTALL_HELP below. It logs in as a user
+who can sudo, or as root. The steps:
 
   1. Key login: when it doesn't work yet, makes ``~/.ssh/id_ed25519`` (or
      the ``-i`` key) if missing and adds it to the server's authorized_keys
@@ -39,7 +43,7 @@ public-key auth.
 
 Usage:
     python deploy.py user@edge-host                    # recorded in servers.json once it succeeds
-    python deploy.py                                   # every recorded server, each with its own options
+    python deploy.py                                   # every server recorded with a config, with its options
     python deploy.py --list                            # the recorded servers
     python deploy.py user@edge-host --forget           # stop deploying it with a bare deploy.py
     python deploy.py user@edge-host --server-only      # key login and the server step, no edge
@@ -2145,14 +2149,28 @@ def save_servers(servers: list[dict]) -> None:
     os.replace(tmp, SERVERS_FILE)
 
 
+# Why a bare run skips a server recorded without a config (an interview
+# deploy, or --reuse without one). It would have to deploy it with --reuse,
+# which renders docker-compose.yml's cert resolvers from the config alone:
+# without one, only the HTTP-01 resolver, so routes on a DNS-01 resolver
+# lose their certificates. And a local .env would replace the remote one
+# verbatim, dropping the ACME_EMAIL the interview wrote.
+NO_CONFIG_HELP = (
+    "For a bare run to deploy it, deploy it by name once with its edge's config"
+    " (config.EXAMPLE.yaml shows the format):\n    python edge/deploy.py {target} --config <file>"
+)
+
+
 def describe_server(rec: dict) -> str:
     """One line: where a recorded server is and how a bare deploy.py deploys it."""
     target = rec["target"] + (f" -p {rec['port']}" if rec.get("port") else "")
     parts = [target, f"dir {rec.get('remote_dir') or DEFAULT_REMOTE_DIR}"]
     if rec.get("config"):
         parts.append(f"config {rec['config']}")
-    if rec.get("reuse") or not rec.get("config"):
-        parts.append("--reuse (keeps its .env and routes.yml)")
+        if rec.get("reuse"):
+            parts.append("--reuse")
+    else:
+        parts.append("no config, so a bare run skips it")
     if rec.get("no_server"):
         parts.append("--no-server")
     return "  ".join(parts)
@@ -2189,7 +2207,12 @@ def record_server(args: argparse.Namespace) -> None:
     else:
         servers.append(rec)
     save_servers(servers)
-    if not old:
+    if not rec["config"]:
+        print(
+            f"\n  Recorded {args.ssh_target} in {SERVERS_FILE}, without a config, so a bare deploy.py skips it."
+            f"\n  {NO_CONFIG_HELP.format(target=args.ssh_target)}"
+        )
+    elif not old:
         print(f"\n  Recorded {args.ssh_target} in {SERVERS_FILE}: a bare deploy.py deploys it again.")
 
 
@@ -2199,7 +2222,7 @@ def list_servers() -> int:
     if not servers:
         print(f"No servers recorded in {SERVERS_FILE}. A deploy by name that succeeds records its server.")
         return 0
-    print(f"Servers in {SERVERS_FILE}, which a bare deploy.py deploys:")
+    print(f"Servers recorded in {SERVERS_FILE}:")
     for rec in servers:
         print(f"  {describe_server(rec)}  (last deploy {rec.get('last_deploy', '?')})")
     return 0
@@ -2222,9 +2245,9 @@ def deploy_all(args: argparse.Namespace) -> int:
 
     Flags given with the bare command (--no-server, --reuse, --recreate,
     --server-only ...) apply to every server. A server recorded without a
-    config is deployed with --reuse, so its .env and routes.yml stay as they
-    are; the interview never runs here. The live log tail is skipped, and a
-    server that fails doesn't stop the others.
+    config is skipped (NO_CONFIG_HELP says why), so the interview never runs
+    here. The live log tail is skipped, and a server that fails doesn't stop
+    the others.
     """
     servers = load_servers()
     if not servers:
@@ -2238,7 +2261,19 @@ def deploy_all(args: argparse.Namespace) -> int:
     print(f"\nServers in {SERVERS_FILE}:")
     for i, rec in enumerate(servers, 1):
         print(f"  {i}. {describe_server(rec)}")
-    if not ask_yes(f"\nDeploy to {'it' if len(servers) == 1 else f'all {len(servers)}'}?", default=False):
+    n = sum(1 for rec in servers if rec.get("config"))
+    if n == 0:
+        print(
+            "\nNone of them has a config, so a bare run deploys none. Deploy each by name once with its"
+            " edge's config\n(config.EXAMPLE.yaml shows the format):\n  python edge/deploy.py user@host --config <file>",
+            file=sys.stderr,
+        )
+        return 1
+    if n == len(servers):
+        which = "it" if n == 1 else f"all {n}"
+    else:
+        which = "the one with a config" if n == 1 else f"the {n} with a config"
+    if not ask_yes(f"\nDeploy to {which}?", default=False):
         print("Nothing deployed.")
         return 1
 
@@ -2246,6 +2281,10 @@ def deploy_all(args: argparse.Namespace) -> int:
     for i, rec in enumerate(servers, 1):
         target = rec["target"]
         print(f"\n{'=' * 72}\n[{i}/{len(servers)}] {target}\n{'=' * 72}")
+        if not rec.get("config"):
+            print(f"  Skipped: recorded without a config.\n  {NO_CONFIG_HELP.format(target=target)}")
+            results.append((target, "skipped: no config"))
+            continue
         missing = [p for p in (rec.get("identity"), rec.get("config"), rec.get("env_file")) if p and not Path(p).exists()]
         if missing:
             print(f"  Skipped: {', '.join(missing)} no longer exists. Deploy it by name to record new paths.")
@@ -2256,10 +2295,9 @@ def deploy_all(args: argparse.Namespace) -> int:
         one.port = rec.get("port")
         one.identity = rec.get("identity")
         one.remote_dir = rec.get("remote_dir") or DEFAULT_REMOTE_DIR
-        one.config = Path(rec["config"]) if rec.get("config") else None
-        one.no_config_autodetect = one.config is None
+        one.config = Path(rec["config"])
         one.env_file = Path(rec["env_file"]) if rec.get("env_file") else None
-        one.reuse = args.reuse or bool(rec.get("reuse")) or one.config is None
+        one.reuse = args.reuse or bool(rec.get("reuse"))
         one.no_server = args.no_server or bool(rec.get("no_server"))
         one.no_logs = True
         try:
@@ -2274,7 +2312,7 @@ def deploy_all(args: argparse.Namespace) -> int:
             save_servers(servers)
         results.append((target, "ok" if rc == 0 else f"FAILED (exit {rc})"))
 
-    print(f"\n{'=' * 72}\nDeployed {len(servers)} server(s):")
+    print(f"\n{'=' * 72}\n{len(servers)} server(s):")
     for target, outcome in results:
         print(f"  {target}: {outcome}")
     return 0 if all(outcome == "ok" for _, outcome in results) else 1
@@ -2287,7 +2325,7 @@ def main() -> int:
         "ssh_target",
         nargs="?",
         help="SSH destination, e.g. user@edge-host or host alias from ~/.ssh/config. "
-        f"Leave it out to deploy every server recorded in {SERVERS_FILE.name}",
+        f"Leave it out to deploy every server recorded in {SERVERS_FILE.name} with a config",
     )
     parser.add_argument(
         "--remote-dir",
@@ -2422,12 +2460,11 @@ def deploy_one(args: argparse.Namespace) -> int:
     # Config resolution: explicit --config wins (and errors on missing); else
     # auto-detect config.{yaml,yml,toml,json} next to this script. The names
     # are .gitignored, so a present file means "use me" - picking it up
-    # silently would be too magical, so we print a banner. A recorded server
-    # deployed without a config gets none (no_config_autodetect), so a config
-    # added since, meant for another server, can't reach it.
+    # silently would be too magical, so we print a banner. A bare run deploys
+    # only servers recorded with a config, so it never auto-detects one.
     config: dict = {}
     config_path: Path | None = args.config
-    if config_path is None and not getattr(args, "no_config_autodetect", False):
+    if config_path is None:
         for name in ("config.yaml", "config.yml", "config.toml", "config.json"):
             candidate = HERE / name
             if candidate.exists():
