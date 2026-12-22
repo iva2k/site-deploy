@@ -54,7 +54,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -114,45 +113,16 @@ Reference: https://docs.docker.com/engine/install/
 """
 
 PORT_CONFLICT_HELP = """\
-  Free :80 and :443 before re-running. Without sudo, listener process
-  names may show as 'unknown' / 'probable'; for full detail run on the
-  remote:
+  If an edge (Traefik) already runs from another directory, such as an
+  install made before the default --remote-dir changed, deploy to that
+  directory: pass it with --remote-dir, as the lines above show, rather
+  than start a second edge beside it.
+
+  Otherwise free :80 and :443 before re-running. Without sudo, listener
+  process names may show as 'unknown' / 'probable'; for full detail run
+  on the remote:
 
       sudo ss -tlnp 'sport = :80 or sport = :443'
-"""
-
-APACHE_REMEDIATION = """\
-  Apache detected on a port Traefik needs. Two options:
-
-  1. Coexist behind Traefik (recommended - keeps existing vhosts, lets
-     Traefik handle TLS for everything):
-
-       sudo $EDITOR /etc/apache2/ports.conf
-         # replace  'Listen 80'   with  'Listen 127.0.0.1:8080'
-         # remove   'Listen 443'  (Traefik handles TLS now)
-       sudo a2dissite default-ssl                  # turn off Apache :443 vhost
-       # edit your existing vhosts: change <VirtualHost *:80>  ->  <VirtualHost *:8080>
-       sudo apachectl configtest && sudo systemctl reload apache2
-
-     Then uncomment the `lamp` router and service in
-     edge/dynamic/routes.yml so Traefik routes the bare domain to
-     Apache (see the README's "Coexistence Option 2" section).
-
-  2. Stop Apache entirely (if it's no longer serving anything you need):
-
-       sudo systemctl stop apache2
-       sudo systemctl disable apache2
-"""
-
-NGINX_REMEDIATION = """\
-  nginx detected on a port Traefik needs. Either stop it:
-
-      sudo systemctl stop nginx && sudo systemctl disable nginx
-
-  …or move it to an internal port and proxy through Traefik (same shape
-  as the Apache pattern: change 'listen 80;' to 'listen 127.0.0.1:8080;'
-  in your vhosts, drop the 'listen 443 ssl;' lines, then add a Traefik
-  router for the bare domain pointing at 127.0.0.1:8080).
 """
 
 DOCKER_ACCESS_HELP = """\
@@ -174,22 +144,6 @@ DOCKER_ACCESS_HELP = """\
   the service is stopped - start it with:
 
       sudo systemctl enable --now docker
-"""
-
-KVM_INFO = """\
-  KVM is not available on the remote host (/dev/kvm missing or not accessible).
-
-  Plain Docker (containers via namespaces / cgroups) works fine without KVM.
-  KVM is needed for: Docker Desktop on Linux, firecracker / kata-containers,
-  nested VMs, and any workload that boots a real VM inside a container.
-
-  If you need it, on the remote host:
-
-    1. Verify CPU virtualization is enabled in BIOS/UEFI.
-    2. Check CPU support:    grep -cE '(vmx|svm)' /proc/cpuinfo    # nonzero = ok
-    3. Install qemu-kvm:     sudo apt-get install -y qemu-kvm libvirt-daemon-system
-    4. Add user to kvm:      sudo usermod -aG kvm,libvirt $USER    # log out / back in
-    5. Reboot or modprobe kvm-intel / kvm-amd
 """
 
 
@@ -1081,45 +1035,6 @@ def repair_console_output() -> None:
         kernel32.SetConsoleMode(handle, mode.value | enable_processed_output)
 
 
-def _ssh_run_clean(
-    cmd: list[str],
-    stdin_input: str | None = None,
-    timeout: float | None = None,
-) -> subprocess.CompletedProcess[str]:
-    r"""subprocess.run wrapper safe for piping bash heredocs over ssh.
-
-    Critical Windows-specific bug this avoids: Python's text-mode
-    subprocess (``text=True``) translates every ``\n`` in the input
-    string to ``os.linesep`` (i.e. ``\r\n``) on the way to the child
-    process's stdin. The right call when the child is a Windows
-    program reading text - but here the child is ssh, which forwards
-    the bytes verbatim to a *remote bash* expecting LF endings. Each
-    line of the bash script then arrives with a trailing ``\r``, which
-    sometimes survives as part of variable values, breaks ``case``
-    parsing, and causes bash exits that ssh propagates as 255.
-
-    This helper bypasses TextIOWrapper by writing stdin as raw UTF-8
-    bytes (no translation), then decodes captured stdout / stderr from
-    UTF-8 with replacement on errors. Outwardly looks the same as
-    ``subprocess.run(... text=True, capture_output=True)``, but with
-    intact line endings on the wire.
-    """
-    stdin_bytes = stdin_input.encode("utf-8") if stdin_input is not None else None
-    proc = subprocess.run(
-        cmd,
-        input=stdin_bytes,
-        capture_output=True,
-        check=False,
-        timeout=timeout,
-    )
-    return subprocess.CompletedProcess(
-        args=proc.args,
-        returncode=proc.returncode,
-        stdout=(proc.stdout or b"").decode("utf-8", errors="replace"),
-        stderr=(proc.stderr or b"").decode("utf-8", errors="replace"),
-    )
-
-
 def run_streaming_ssh(cmd: list[str], script: str) -> int:
     """Open one ssh session, stream a bash script through stdin, print output live.
 
@@ -1175,47 +1090,6 @@ def run_streaming_ssh(cmd: list[str], script: str) -> int:
 
         feeder.join(timeout=2)
         return proc.wait()
-
-
-def run_ssh_with_backoff(
-    cmd: list[str],
-    stdin_input: str | None = None,
-    backoffs: list[int] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run an ssh command and retry on ssh-level transport failures.
-
-    Returncode 255 = ssh's own error (connect timeout, network reset,
-    etc.) - distinct from a remote command's non-zero exit. By the time
-    a caller invokes this in the deploy flow, auth has already succeeded
-    in the upfront ``verify_ssh_password`` probe, so 255 here means a
-    transient TCP-level blip (ISP NAT, the host's connection tracking
-    glitching after a docker restart, MaxStartups, sshguard cooldown,
-    etc.) - safe to backoff-retry without adding to any auth-failure
-    tally that fail2ban / sshguard would notice.
-
-    Default schedule: 5 s -> 15 s -> 45 s between four total attempts
-    (~65 s of waiting before giving up). Override via ``backoffs`` for
-    a different cadence; pass ``[]`` to disable retries entirely.
-
-    Routes stdin through ``_ssh_run_clean`` so bash heredocs survive
-    Windows-side newline translation intact.
-    """
-    if backoffs is None:
-        backoffs = [5, 15, 45]
-    total_attempts = len(backoffs) + 1
-    proc = _ssh_run_clean(cmd, stdin_input)
-    for i, delay in enumerate(backoffs, start=1):
-        if proc.returncode != 255:
-            break
-        snippet = (proc.stderr or "").strip().splitlines()[0] if proc.stderr else "<no stderr>"
-        print(
-            f"  ssh transient failure (attempt {i}/{total_attempts}): {snippet[:160]}",
-            file=sys.stderr,
-        )
-        print(f"  Retrying in {delay}s...", file=sys.stderr)
-        time.sleep(delay)
-        proc = _ssh_run_clean(cmd, stdin_input)
-    return proc
 
 
 def ssh_supports_multiplex(ssh_bin: str) -> bool:
@@ -1445,413 +1319,6 @@ def close_ssh_master(ssh_bin: str, ssh_target: str, socket_path: str) -> None:
     )
 
 
-def remote_pre_flight(
-    ssh_prefix: list[str],
-    ssh_bin: str,
-    ssh_target: str,
-    sshopts: list[str],
-    remote_dir: str,
-    *,
-    do_backup: bool,
-    use_sudo: bool = True,
-    sudo_password: str | None = None,
-) -> bool:
-    """Bundle docker check + KVM check + (optional) config backup in one ssh call.
-
-    A single round trip costs one password prompt on platforms where slave
-    multiplex doesn't help (Windows MSYS2). Returns True on success, False
-    if docker / compose are missing (with help printed).
-
-    Backup is conditional: skipped when ``--reuse`` is in effect (caller
-    passes ``do_backup=False``).
-    """
-    backup_block = ""
-    if do_backup:
-        backup_block = f"""\
-echo '== backup'
-if cd {remote_dir} 2>/dev/null; then
-    TS=$(date +%Y%m%d-%H%M%S)
-    for f in .env dynamic/routes.yml; do
-        if [ -f "$f" ]; then
-            (umask 077 && cp "$f" "$f.bak-$TS")
-            echo "  backed up $f -> $f.bak-$TS"
-        fi
-    done
-fi
-"""
-
-    want_sudo = "1" if use_sudo else "0"
-    # Embed the password so the remote `sudo -S` can read it from stdin
-    # without re-prompting the user. The script body is encrypted by ssh
-    # in transit; on the remote it lives only in the bash subshell's
-    # memory for the duration of the script. shlex.quote handles every
-    # character (spaces, quotes, $, backslashes) safely.
-    password_decl = ""
-    if use_sudo and sudo_password:
-        password_decl = f"PASSWORD={shlex.quote(sudo_password)}\n"
-
-    script = f"""\
-set +e
-{password_decl}WANT_SUDO={want_sudo}
-REMOTE_DIR={shlex.quote(remote_dir)}
-
-# sudo helper: feed the SSH password to `sudo -S` if PASSWORD is set
-# (matches how upload.sh feeds passwords via sshpass), else fall back to
-# `sudo -n` which only succeeds with passwordless sudo.
-sudo_priv() {{
-    if [ -n "${{PASSWORD:-}}" ]; then
-        echo "$PASSWORD" | sudo -S -p '' -- "$@"
-    else
-        sudo -n -- "$@"
-    fi
-}}
-
-# Try to enter the deploy dir. If it doesn't exist (first deploy) we
-# can't ask docker compose anything project-scoped - leave HAS_DIR=0
-# and skip self-detection / state reporting accordingly.
-HAS_DIR=0
-SELF_TRAEFIK_ID=""
-SELF_TRAEFIK_STATE=""
-if eval cd "$REMOTE_DIR" 2>/dev/null; then
-    HAS_DIR=1
-    SELF_TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)
-    if [ -n "$SELF_TRAEFIK_ID" ]; then
-        SELF_TRAEFIK_STATE=$(docker inspect --format='{{{{.State.Status}}}}' "$SELF_TRAEFIK_ID" 2>/dev/null)
-    fi
-fi
-echo "HAS_DIR=$HAS_DIR"
-echo "SELF_TRAEFIK_STATE=$SELF_TRAEFIK_STATE"
-
-echo '== docker'
-command -v docker >/dev/null 2>&1 || exit 10
-docker compose version >/dev/null 2>&1 || exit 11
-docker info >/dev/null 2>&1 || exit 12
-echo '== ports'
-# Check that :80 and :443 are free for Traefik. Without sudo, the kernel
-# hides the listening process's name for sockets owned by other users
-# (apache -> www-data, nginx -> nginx, etc.). With WANT_SUDO=1 we try
-# sudo (passwordless or with the SSH password); on success ss -tlnp
-# returns definitive names, otherwise fall back to systemctl-probing
-# the common culprits.
-if command -v ss >/dev/null 2>&1; then
-    SUDO_TRIED=0
-    SUDO_OK=0
-    if [ "$WANT_SUDO" = "1" ]; then
-        SUDO_TRIED=1
-        if sudo_priv true >/dev/null 2>&1; then
-            SUDO_OK=1
-        fi
-    fi
-    echo "SUDO_TRIED=$SUDO_TRIED"
-    echo "SUDO_OK=$SUDO_OK"
-
-    port_busy=0
-    for p in 80 443; do
-        if ss -tln "sport = :$p" 2>/dev/null | tail -n +2 | grep -q LISTEN; then
-            if [ "$SUDO_OK" = "1" ]; then
-                proc=$(sudo_priv ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 \\
-                       | sed -n 's/.*users:(("\\([^"]*\\)".*/\\1/p' | head -1)
-            else
-                proc=$(ss -tlnp "sport = :$p" 2>/dev/null | tail -n +2 \\
-                       | sed -n 's/.*users:(("\\([^"]*\\)".*/\\1/p' | head -1)
-            fi
-            if [ -z "$proc" ]; then
-                for svc in apache2 httpd nginx lighttpd caddy traefik; do
-                    if systemctl is-active --quiet "$svc" 2>/dev/null; then
-                        proc="$svc (probable)"
-                        break
-                    fi
-                done
-            fi
-            [ -z "$proc" ] && proc="unknown"
-
-            # Self-detection: if the listener is docker-proxy / traefik
-            # and *our* compose project has a traefik container, the
-            # port is held by us (not a conflict). Report informationally
-            # and skip the abort.
-            is_self=0
-            case "$proc" in
-                docker-proxy*|traefik*)
-                    [ -n "$SELF_TRAEFIK_ID" ] && is_self=1
-                    ;;
-            esac
-            if [ "$is_self" = "1" ]; then
-                echo "PORT_${{p}}_SELF=$proc"
-            else
-                echo "PORT_${{p}}=$proc"
-                port_busy=1
-            fi
-        fi
-    done
-    [ $port_busy -eq 1 ] && exit 13
-else
-    echo "PORT_CHECK_SKIPPED=ss command missing"
-fi
-echo '== kvm'
-if [ -e /dev/kvm ]; then
-    echo "KVM_OK"
-else
-    echo "KVM_MISSING"
-fi
-{backup_block}
-echo '== done'
-"""
-    proc = run_ssh_with_backoff(
-        [*ssh_prefix, ssh_bin, *sshopts, ssh_target, "bash", "-s"],
-        stdin_input=script,
-    )
-
-    if proc.returncode == 255:
-        print("  Could not reach the remote after retries.", file=sys.stderr)
-        if proc.stderr:
-            print(f"  Last ssh error: {proc.stderr.strip().splitlines()[-1][:200]}", file=sys.stderr)
-        print(
-            "\n  The deploy hasn't started yet - no files pushed, no\n"
-            "  containers touched. Common causes:\n"
-            "    - transient network blip (try again in a moment)\n"
-            "    - fail2ban / sshguard banning your IP from the burst of\n"
-            "      connections (probe + verify + pre-flight in quick\n"
-            "      succession can trip aggressive rules)\n"
-            "    - host-side firewall just engaged (ufw / iptables)\n"
-            "    - SSH server's MaxStartups limit exceeded\n"
-            "  Verify SSH manually before retrying:\n"
-            f"    ssh {ssh_target} true\n",
-            file=sys.stderr,
-        )
-        return False
-
-    if proc.returncode == 10:
-        print("  docker missing on remote.", file=sys.stderr)
-        print(DOCKER_INSTALL_HELP, file=sys.stderr)
-        return False
-    if proc.returncode == 11:
-        print("  docker compose plugin missing on remote.", file=sys.stderr)
-        print(DOCKER_INSTALL_HELP, file=sys.stderr)
-        return False
-    if proc.returncode == 12:
-        print("  docker daemon socket not accessible by this user.", file=sys.stderr)
-        print(DOCKER_ACCESS_HELP, file=sys.stderr)
-        return False
-    if proc.returncode == 13:
-        print("  Required ports :80 / :443 are already in use on the remote.\n", file=sys.stderr)
-        port_holders: dict[int, str] = {}
-        for line in proc.stdout.splitlines():
-            if line.startswith("PORT_80="):
-                port_holders[80] = line[len("PORT_80=") :]
-            elif line.startswith("PORT_443="):
-                port_holders[443] = line[len("PORT_443=") :]
-        for p in (80, 443):
-            if p in port_holders:
-                print(f"    :{p:<3} -> {port_holders[p]}", file=sys.stderr)
-        print(file=sys.stderr)
-        print(PORT_CONFLICT_HELP, file=sys.stderr)
-        holders_blob = " ".join(port_holders.values()).lower()
-        if "apache" in holders_blob or "httpd" in holders_blob:
-            print(APACHE_REMEDIATION, file=sys.stderr)
-        elif "nginx" in holders_blob:
-            print(NGINX_REMEDIATION, file=sys.stderr)
-        return False
-    if proc.returncode != 0:
-        print(f"  remote pre-flight failed (exit {proc.returncode}):", file=sys.stderr)
-        if proc.stderr:
-            print(proc.stderr.rstrip(), file=sys.stderr)
-        return False
-
-    out = proc.stdout
-    print("  docker + compose OK.")
-
-    # Existing-deployment awareness: report what was running before the
-    # push, and warn if the container is in a state that 'docker compose
-    # up -d' alone won't fix (restarting / exited).
-    self_state = ""
-    for line in out.splitlines():
-        if line.startswith("SELF_TRAEFIK_STATE="):
-            self_state = line[len("SELF_TRAEFIK_STATE=") :].strip()
-            break
-    if self_state:
-        print(f"  Existing traefik container: {self_state}")
-        if self_state in ("restarting", "exited", "dead"):
-            print(
-                f"    Note: container is '{self_state}'. 'docker compose up -d' alone\n"
-                "          may treat it as up-to-date and not restart it. Re-run\n"
-                "          with --recreate to force a clean restart.",
-                file=sys.stderr,
-            )
-
-    # Self-bound ports (docker-proxy / traefik from our compose project)
-    # are reported informationally - they're not a conflict, just a note
-    # that the existing deployment is still serving.
-    self_ports = []
-    for line in out.splitlines():
-        if line.startswith("PORT_80_SELF="):
-            self_ports.append(("80", line[len("PORT_80_SELF=") :].strip()))
-        elif line.startswith("PORT_443_SELF="):
-            self_ports.append(("443", line[len("PORT_443_SELF=") :].strip()))
-
-    if "PORT_CHECK_SKIPPED=" in out:
-        print("  Ports :80 / :443: not checked (ss command missing).")
-    elif self_ports:
-        sudo_note = ""
-        if "SUDO_TRIED=1" in out:
-            sudo_note = " (sudo authoritative)" if "SUDO_OK=1" in out else ""
-        held_by = ", ".join(f":{p} -> {proc_name}" for p, proc_name in self_ports)
-        print(f"  Ports :80 / :443: held by THIS deployment ({held_by}).{sudo_note}")
-    else:
-        sudo_note = ""
-        if "SUDO_TRIED=1" in out:
-            sudo_note = (
-                " (sudo authoritative)"
-                if "SUDO_OK=1" in out
-                else " (sudo unavailable; would need NOPASSWD for full detection)"
-            )
-        print(f"  Ports :80 / :443: free.{sudo_note}")
-
-    if "KVM_OK" in out:
-        print("  KVM: /dev/kvm present.")
-    else:
-        print(KVM_INFO)
-    if do_backup:
-        for line in out.splitlines():
-            if line.startswith("  backed up "):
-                print(line)
-    return True
-
-
-POST_LAUNCH_SCRIPT = r"""
-set +e
-__PASSWORD_DECL__WANT_SUDO=__WANT_SUDO__
-
-sudo_priv() {
-    if [ -n "${PASSWORD:-}" ]; then
-        echo "$PASSWORD" | sudo -S -p '' -- "$@"
-    else
-        sudo -n -- "$@"
-    fi
-}
-
-cd __REMOTE_DIR__ 2>/dev/null || { echo "FAIL: cannot cd to __REMOTE_DIR__"; exit 30; }
-
-echo
-echo "=== docker compose status ==="
-docker compose ps
-
-echo
-echo "=== container details ==="
-TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)
-if [ -z "$TRAEFIK_ID" ]; then
-    echo "  traefik service NOT running."
-    echo
-    echo "  --- docker compose ps -a (including stopped) ---"
-    docker compose ps -a
-    echo
-    echo "  --- last 100 log lines from any traefik attempt ---"
-    docker compose logs --tail=100 traefik 2>&1 | tail -100
-    exit 31
-fi
-NAME=$(docker inspect --format='{{.Name}}' "$TRAEFIK_ID" 2>/dev/null | sed 's|^/||')
-STATUS=$(docker inspect --format='{{.State.Status}}' "$TRAEFIK_ID" 2>/dev/null)
-RESTARTS=$(docker inspect --format='{{.RestartCount}}' "$TRAEFIK_ID" 2>/dev/null)
-STARTED=$(docker inspect --format='{{.State.StartedAt}}' "$TRAEFIK_ID" 2>/dev/null)
-echo "  Name:     $NAME"
-echo "  Status:   $STATUS  (restarts: $RESTARTS, started: $STARTED)"
-
-echo
-echo "=== container port mappings ==="
-docker port "$TRAEFIK_ID" || echo "  (no ports exported)"
-
-echo
-echo "=== host listeners on :80 and :443 ==="
-SUDO_OK=0
-if [ "$WANT_SUDO" = "1" ] && sudo_priv true >/dev/null 2>&1; then
-    SUDO_OK=1
-fi
-if [ "$SUDO_OK" = "1" ]; then
-    sudo_priv ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null
-else
-    echo "  (sudo unavailable; process names may be hidden)"
-    ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null
-fi
-[ -z "$(ss -tln 'sport = :80' 2>/dev/null | tail -n +2)"  ] && echo "  WARNING: nothing listening on :80"
-[ -z "$(ss -tln 'sport = :443' 2>/dev/null | tail -n +2)" ] && echo "  WARNING: nothing listening on :443"
-
-echo
-echo "=== HTTP probes (from the edge host itself) ==="
-for url in "http://localhost/" "https://localhost/"; do
-    code=$(curl -sk -o /dev/null -w '%{http_code} (%{time_total}s)' --max-time 5 "$url" 2>&1)
-    echo "  $url  ->  ${code:-FAIL}"
-done
-
-echo
-echo "=== Traefik log entries (last 200 lines, filtered) ==="
-docker logs --tail=200 "$TRAEFIK_ID" 2>&1 \
-    | grep -iE 'error|warn|cert|entrypoint|listening|panic|fatal|denied|failed|bind' \
-    | tail -25
-
-if [ "$STATUS" != "running" ]; then
-    exit 32
-fi
-"""
-
-
-def post_launch_check(
-    ssh_prefix: list[str],
-    ssh_bin: str,
-    ssh_target: str,
-    sshopts: list[str],
-    remote_dir: str,
-    *,
-    use_sudo: bool,
-    sudo_password: str | None,
-) -> int:
-    """After ``docker compose up -d``, run a single bundled diagnostic ssh call.
-
-    Reports container status, port mappings (host-side), listener bindings on
-    :80 / :443, HTTP / HTTPS probe results from the edge host itself, and any
-    recent error / warning / certificate / entrypoint log entries. All in one
-    ssh round trip so password / 2FA prompts (if any) are minimised.
-
-    Returns the remote exit code: 0 on healthy, 30+ on various trouble (31 =
-    no traefik service, 32 = container not running). Caller prints the
-    captured stdout regardless so the user always sees the diagnostic.
-    """
-    password_decl = ""
-    if use_sudo and sudo_password:
-        password_decl = f"PASSWORD={shlex.quote(sudo_password)}\n"
-    want_sudo = "1" if use_sudo else "0"
-
-    script = (
-        POST_LAUNCH_SCRIPT.replace("__PASSWORD_DECL__", password_decl)
-        .replace("__WANT_SUDO__", want_sudo)
-        .replace("__REMOTE_DIR__", remote_dir)
-    )
-
-    proc = run_ssh_with_backoff(
-        [*ssh_prefix, ssh_bin, *sshopts, ssh_target, "bash", "-s"],
-        stdin_input=script,
-    )
-
-    if proc.stdout:
-        print(proc.stdout, end="")
-    if proc.stderr:
-        print(proc.stderr, end="", file=sys.stderr)
-
-    if proc.returncode == 255:
-        print(
-            "\n  Post-launch check skipped: SSH still unreachable after retry.\n"
-            "  The deploy itself probably succeeded - rsync and 'docker compose\n"
-            "  up -d' completed before this step. Common causes:\n"
-            "    - transient network blip / ISP throttling / fail2ban backoff\n"
-            "    - host-side firewall (ufw / iptables) tripped by the burst\n"
-            "    - the host briefly rebooted or rotated public IP\n"
-            "  Verify manually once the host is reachable:\n"
-            f"    ssh {ssh_target} 'cd {remote_dir} && docker compose ps'\n"
-            f"    ssh {ssh_target} 'cd {remote_dir} && docker compose logs traefik | tail -50'\n",
-            file=sys.stderr,
-        )
-
-    return proc.returncode
-
-
 def build_unified_deploy_script(
     *,
     remote_dir: str,
@@ -1868,7 +1335,10 @@ def build_unified_deploy_script(
 
       1. Setup variables, sudo helper.
       2. Pre-flight: docker / docker-compose / docker-info / KVM / port check
-         with self-detection of our own running traefik.
+         with self-detection of our own running traefik. When the ports are
+         taken and nothing runs from ``remote_dir``, it names the directory
+         of any other running edge (compose service ``traefik``), with the
+         ``--remote-dir`` to pass.
       3. Backup (when ``do_backup``) of every existing remote file that
          ``files`` overwrites, owner-only. A failed copy exits 20 before any
          upload.
@@ -1982,7 +1452,29 @@ def build_unified_deploy_script(
     add("            fi")
     add("        fi")
     add("    done")
-    add("    [ $port_busy -eq 1 ] && exit 13")
+    add("    if [ $port_busy -eq 1 ]; then")
+    # Nothing runs from REMOTE_DIR, yet the ports are taken: the usual cause is
+    # this edge running from another directory, such as an install made with an
+    # older default --remote-dir. Docker names a compose project's directory.
+    add('        if [ -z "$SELF_TRAEFIK_ID" ]; then')
+    add(
+        "            other_dirs=$(docker ps --filter label=com.docker.compose.service=traefik"
+        " --format '{{.Label \"com.docker.compose.project.working_dir\"}}' 2>/dev/null | sort -u)"
+    )
+    add('            if [ -n "$other_dirs" ]; then')
+    add('                echo "  An edge (Traefik) is running from another directory. If it is this edge, deploy to it:"')
+    add("                while IFS= read -r d; do")
+    add('                    [ -n "$d" ] || continue')
+    add('                    case "$d" in')
+    add('                        "$HOME"/*) arg=${d#"$HOME"/} ;;')
+    add("                        *) arg=$d ;;")
+    add("                    esac")
+    add('                    echo "    $d  ->  --remote-dir $arg"')
+    add('                done <<< "$other_dirs"')
+    add("            fi")
+    add("        fi")
+    add("        exit 13")
+    add("    fi")
     add('    echo "  ports :80 / :443 OK"')
     add("else")
     add('    echo "  ss not available; skipping port check"')
@@ -2619,9 +2111,8 @@ def _deploy(
     if rc == 13:
         print(file=sys.stderr)
         print(PORT_CONFLICT_HELP, file=sys.stderr)
-        # remediation hints inferred from the streamed output were already
-        # printed inline by the bash side; nothing more to add here unless
-        # we want to re-print apache/nginx-specific blocks.
+        # The streamed output above already names what holds each port and,
+        # when another edge runs, its directory.
         return 1
     if rc == 20:
         print(
