@@ -79,15 +79,19 @@ can read and write and that people edit by hand. Keep to it exactly: a tool pars
 
   * [ ] 010 | P2 | [OPS] An open task. #### What to do and how to check it. | 009
 
-  ### [Sprint] Title of a sprint not started yet
+  ### [Sprint5] Title of a sprint planned next, not started yet
 
   * [ ] 011 | P3 | [HUMAN] An action or decision for the user. #### ... |
 
+  ### [Sprint] Title of a sprint not planned yet
+
+  * [ ] 012 | P4 | [DOCS] A task for later. #### ... |
+
   ### [Parked]
 
-  * [ ] 012 | P5 | [IDEA] An idea kept for later. #### ... |
+  * [ ] 013 | P5 | [IDEA] An idea kept for later. #### ... |
 
-  * [ ] 013 | P5 | _next_id: duplicate this line for a new task and bump this id |
+  * [ ] 014 | P5 | _next_id: duplicate this line for a new task and bump this id |
   ```
 
 - **Task row:** one line: `* [ ] <id> | P<1-5> | [TAG] ... Title. #### details | <blocked_by ids>`. The checkbox is
@@ -100,9 +104,10 @@ can read and write and that people edit by hand. Keep to it exactly: a tool pars
 - **Spacing:** one blank line between task rows, between changelog lines, and before and after every header and
   preamble paragraph, and never two in a row. A row wraps to several lines on screen; the blank line keeps rows
   apart for a reader, and Markdown renders it the same.
-- **Sprints:** each level-3 header is a sprint, and the rows under it are its tasks. `[Sprint]` is a sprint not
-  started; when its first task starts, it becomes `[Sprint<N> <YYYY-MMDD>]` with the next number and today's date.
-  A paragraph under the header is its preamble. Headers without a sprint tag, such as `### [Parked]` and
+- **Sprints:** each level-3 header is a sprint, and the rows under it are its tasks. A sprint not started is
+  `[Sprint]`, or `[Sprint<N>]` once its place in the plan is set. When its first task starts, it becomes
+  `[Sprint<N> <YYYY-MMDD>]` with today's date: it keeps its planned number, or else takes the next one. Numbers are
+  never reused. A paragraph under the header is its preamble. Headers without a sprint tag, such as `### [Parked]` and
   `### [Declined]`, only group rows and are never archived.
 - **Review state:** finishing a task sets `[TO_REVIEW <id>]` right after the sprint tag (replacing any other review
   tag). When the user has reviewed the finished work, the tag becomes `[REVIEWED <YYYY-MMDD> <reviewer>]`, with the
