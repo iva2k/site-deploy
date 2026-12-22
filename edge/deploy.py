@@ -117,17 +117,23 @@ WIN_DIRECT_SLAVE_UNRELIABLE = platform.system() == "Windows"
 DOCKER_INSTALL_HELP = """\
 Docker or the docker compose plugin is missing on the remote host.
 
-Recommended (works on any Linux - adds Docker's official apt/dnf repo and
-installs the engine + CLI + containerd + compose plugin + buildx in one shot):
+Recommended: Docker's install script. It adds Docker's official apt/dnf repo
+and installs the engine + CLI + containerd + compose plugin + buildx in one
+shot, on the distros it supports: Debian, Ubuntu, Raspberry Pi OS, Fedora,
+and RHEL and its rebuilds (CentOS, Rocky, Alma, Oracle). Not Arch.
 
     curl -fsSL https://get.docker.com | sh
     sudo usermod -aG docker $USER    # log out / back in for the group change to apply
     sudo systemctl enable --now docker
 
-Distro packages (no third-party repo, but compose-plugin name varies):
+Distro packages (no third-party repo, but the compose package's name varies):
 
-    Ubuntu 22.04+ / Debian 12+:
+    Ubuntu 22.04+:
         sudo apt-get install -y docker.io docker-compose-v2
+    Debian 13+:
+        sudo apt-get install -y docker.io docker-compose
+    Debian 12: use the script above. Its docker-compose is the old v1,
+        which 'docker compose' doesn't find, and it has no docker-compose-v2.
     Fedora 39+:
         sudo dnf install -y moby-engine docker-compose
     Arch:
@@ -136,8 +142,9 @@ Distro packages (no third-party repo, but compose-plugin name varies):
 If 'apt' reports 'Unable to locate package docker-compose-plugin', it means
 that package lives only in Docker's official repository (download.docker.com)
 - not in your distro's repos. Either:
-  (a) use the get.docker.com one-liner above (simplest), or
-  (b) install docker-compose-v2 from your distro (Ubuntu 22.04+ / Debian 12+), or
+  (a) use the get.docker.com script above (simplest), or
+  (b) install your distro's package above: docker-compose-v2 on Ubuntu 22.04+,
+      docker-compose on Debian 13+ (none on Debian 12), or
   (c) follow the manual repo steps at https://docs.docker.com/engine/install/
 
 Reference: https://docs.docker.com/engine/install/

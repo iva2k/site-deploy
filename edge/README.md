@@ -25,14 +25,14 @@ Each LAN target listens on plain HTTP at `:8080`. Traefik terminates TLS at the 
 
   Every hostname that gets its cert over HTTP-01 must resolve to this IP, including each `apache.domains` entry and its `www.` SAN. List a parked or forwarded domain only after its DNS points here; until then its challenge fails each time Traefik starts.
 * **LAN target IPs**: pin the laptop and desktop to stable LAN addresses (DHCP reservation, static IP, or mDNS hostname like `laptop.local`).
-* **Docker** and its compose plugin on the edge host. `deploy.py` sets up the rest of the server, but not these: without them the edge deploy stops at `docker missing` and prints how to install them. On any Linux, Docker's own script installs both:
+* **Docker** and its compose plugin on the edge host. `deploy.py` sets up the rest of the server, but not these: without them the edge deploy stops at `docker missing` and prints how to install them. On the distros it supports (Debian, Ubuntu, Raspberry Pi OS, Fedora, and RHEL and its rebuilds; not Arch), Docker's own script installs both:
 
   ```bash
   curl -fsSL https://get.docker.com | sh
   sudo usermod -aG docker $USER    # takes effect at the next login, so at the next deploy
   ```
 
-  On Ubuntu 22.04 and newer, the distro's packages work too: `sudo apt-get install -y docker.io docker-compose-v2`.
+  The distro's own packages work too on Ubuntu 22.04 and newer (`sudo apt-get install -y docker.io docker-compose-v2`) and on Debian 13 and newer (`sudo apt-get install -y docker.io docker-compose`). Debian 12 has no such package: its `docker-compose` is the old v1, which `docker compose` doesn't find, so use the script there.
 
 ## Setup
 
@@ -103,7 +103,7 @@ The script asks for: Let's Encrypt email, `dev1` public hostname + LAN target UR
 
 **Remote pre-flight checks:** before pushing, the script verifies docker + the compose plugin (and prints distro-specific install hints if missing), notes whether `/dev/kvm` is present (informational only; plain Docker Engine works without it), and checks that `:80` and `:443` are free or held by this edge. If they're held and nothing runs from `--remote-dir`, it stops, and it names the directory of any other edge that runs, with the `--remote-dir` to pass.
 
-Before pushing, the script checks that `docker` and `docker compose` are usable on the remote. If either is missing it prints distro-specific install instructions (Debian/Ubuntu, RHEL/Fedora, Arch, plus the universal `get.docker.com` one-liner) and aborts.
+Before pushing, the script checks that `docker` and `docker compose` are usable on the remote. If either is missing it prints how to install them (Docker's `get.docker.com` script, and the distro packages for Ubuntu, Debian 13, Fedora and Arch) and aborts.
 
 Every remote file a deploy overwrites, with or without `--reuse`, is backed up first to `<file>.bak-YYYYmmdd-HHMMSS` - re-deploying never silently destroys hand edits. If a backup fails, the deploy stops before it pushes anything. Backups are readable only by the deploying user, and every deploy sets `.env` and its backups to mode `600`, since they hold the DNS provider's API key and the dashboard's credentials; this also repairs an install whose `.env` an older deploy left readable by every account.
 
