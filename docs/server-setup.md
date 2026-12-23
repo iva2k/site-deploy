@@ -149,7 +149,7 @@ restrict,command="/opt/site-hosting/scripts/site-deploy-gate.sh /var/www/example
 
 `restrict` turns off forwarding and terminals. `command=` makes sshd run the gate, as the deploy user, whatever command the client asks for. The gate reads the request and lets through only the two commands the deploy workflow runs:
 
-- an rsync upload into `/var/www/example.com` or a directory under it. It runs through `rrsync -wo`, rsync's own restricted wrapper, which allows writing only, inside that directory.
+- an rsync upload into `/var/www/example.com` or a directory under it. It runs through `rrsync -wo`, rsync's own restricted wrapper, which allows writing only, inside that directory. Its `-munge` option disables uploaded symlinks (see below).
 - `cmp -s -- <file under /var/www/example.com> /etc/apache2/sites-available/<same name>`, the workflow's vhost check.
 
 Everything else is refused with a message (`site-deploy-gate: refused: ...`) and a line in the journal. That includes a shell, any other command, `scp` and `sftp`, a download, and a path outside the site directory. To see the refusals:
@@ -160,6 +160,7 @@ sudo journalctl -t site-deploy-gate
 
 Without the gate, a key with `restrict` alone can run any command as the deploy user. Then whoever holds the key can reach whatever every local account can: services on loopback, files every account can read, and the next local privilege escalation.
 
+- **Symlinks don't work in a deployed tree:** otherwise one could make Apache serve any file it can read, other sites' included. The gate stores each uploaded link with `/rsyncd-munged/` before its target, so it leads nowhere. The first deploy through a gate that does this also changes the links already there. The starter's vhost conf follows no symlink either (`Options -FollowSymLinks`, on the site directory as well as on `html/`), which also covers a key without the gate; give an older site's conf the same lines. Commit a copy of the file instead of a link. This applies to a second tree too.
 - **Keys made before the gate:** run `site-setup.sh` again. It puts the gate on a key that has `restrict` alone and keeps the key itself, so `SSH_KEY` stays as it is. It leaves lines with other options alone and warns about them. A second run changes nothing.
 - **`--no-gate`:** leaves an existing key as it is, and gives a new key `restrict` alone. Use it only for a key that must do more than deploy.
 - **A key that may have leaked:** the gate can't undo what the key did before it had one. Rotate the key (`--new-key`), and look over the deploy user's home directory (`~/.ssh`, `~/.bashrc`, `~/.profile`), which a key without the gate could change.
@@ -190,5 +191,7 @@ Then remove the Traefik route and delete the repo's `production` environment.
 **`site-deploy-gate: refused: ...` in a deploy run.** The deploy key asked for something other than the workflow's upload or vhost check. Usually `deploy_path` isn't the directory `site-setup.sh` was run for (`/var/www/<name>`) or a directory under it. `sudo journalctl -t site-deploy-gate` shows what was asked. `refused: /usr/bin/rrsync is missing` means the server needs rsync 3.2.4 or newer (see [rsync and rrsync](#3-rsync-and-rrsync)).
 
 **rsync `Permission denied`, or Apache returns 403 after a deploy.** Something in the site directory has the wrong owner, group or mode, for example after copying files as root by hand. Rerun `site-setup.sh` to fix it.
+
+**A symlink in the site repo gives 403 or 404, or points to `/rsyncd-munged/...` on the server.** Deploys disable symlinks on purpose (see [What a deploy key can do](#what-a-deploy-key-can-do)). Commit a copy of the file instead.
 
 **A deployed file doesn't change on the site.** Check the rsync output in the run. Files matched by `exclude` aren't uploaded, and server copies of excluded files aren't deleted either.

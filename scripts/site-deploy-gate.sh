@@ -12,6 +12,9 @@
 #   rsync --server ... . <site dir>[/<subdir>]/
 #       An upload into the site directory, run through rrsync -wo: rsync's own
 #       restricted wrapper, write-only and confined to the site directory.
+#       -munge stores an uploaded symlink with /rsyncd-munged/ before its
+#       target, so it leads nowhere and can't make Apache serve files outside
+#       the site.
 #   cmp -s -- <site dir>/<path>/<name> /etc/apache2/sites-available/<name>
 #       The workflow's vhost check.
 #
@@ -79,7 +82,7 @@ case ${words[0]} in
     words[n-1]=/${rest#/}
     SSH_ORIGINAL_COMMAND=${words[*]}
     export SSH_ORIGINAL_COMMAND
-    exec "$rrsync" -wo "$site_dir"
+    exec "$rrsync" -wo -munge "$site_dir"
     ;;
   cmp)
     if [ "$n" != 5 ] || [ "${words[1]}" != -s ] || [ "${words[2]}" != -- ]; then

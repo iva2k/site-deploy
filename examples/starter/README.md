@@ -45,7 +45,7 @@ What it starts from:
   scheme. Nothing loads from another site, so the vhost's Content-Security-Policy can be strict.
 - **The vhost conf** redirects every other name to the canonical one, sets security headers, revalidates HTML and CSS on
   every visit and caches assets for a week, compresses text, and logs the visitor's address instead of the edge's. It
-  allows no `.htaccess`. HSTS starts at one day: with HSTS, visitors can't click past an expired certificate, so the
+  allows no `.htaccess` and follows no symlink, so an uploaded link can't serve files from outside the site. HSTS starts at one day: with HSTS, visitors can't click past an expired certificate, so the
   backlog raises it to a year after the first renewal.
 - **The workflow** calls `deploy-rsync.yml@v1` and writes a deploy stamp outside the DocumentRoot. A site in a folder
   deploys only when that folder or the workflow changes.

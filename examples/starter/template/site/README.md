@@ -44,7 +44,7 @@ python -m http.server 8000 --bind 127.0.0.1 --directory {{site_path}}html
 
 Pushing a change {{#if in_folder}}under `{{site_root}}/` {{/if}}to `main` deploys it: **Deploy** calls site-hosting's
 shared workflow, which uploads the site root to `/var/www/{{domain}}/` with rsync and deletes files that are gone from
-the repo.
+the repo. Commit no symlinks: the server doesn't follow them.
 
 `{{domain}}.conf` is uploaded but not installed: whoever can change Apache's config can run commands as root, and the
 deploy key must not be able to. After a push that changes it, the run warns **Vhost conf not applied**, and an admin
