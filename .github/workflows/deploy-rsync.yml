@@ -9,6 +9,12 @@
 # The deploy key's forced command on the server, scripts/site-deploy-gate.sh,
 # lets through only this job's two remote commands: the rsync upload and the
 # cmp in "Check vhost conf". Change them and the gate together.
+#
+# All of it goes over one SSH connection, which "Connect" opens, with retries,
+# and the later steps reuse: servers that limit new connections (ufw limit,
+# fail2ban, iptables recent) silently drop a client that opens several in a
+# row. The gate still sees every command: sshd applies a key's forced command
+# to each one, not to the connection.
 name: Deploy (rsync)
 
 on:
@@ -142,7 +148,16 @@ jobs:
             printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
           else
             echo "::warning::SSH_KNOWN_HOSTS is not set, so this run trusts whatever host key the server presents."
-            ssh-keyscan -p "$port" -H "$SSH_HOST" > ~/.ssh/known_hosts
+            for attempt in 1 2 3; do
+              ssh-keyscan -T 10 -p "$port" -H "$SSH_HOST" > ~/.ssh/known_hosts || true
+              if [ -s ~/.ssh/known_hosts ] || [ "$attempt" = 3 ]; then break; fi
+              echo "::warning::ssh-keyscan attempt $attempt returned no keys; retrying in 10s"
+              sleep 10
+            done
+            if ! [ -s ~/.ssh/known_hosts ]; then
+              echo "::error::ssh-keyscan returned no keys for $SSH_HOST:$port after 3 attempts. See 'Connection timed out' in site-hosting's docs/server-setup.md."
+              exit 1
+            fi
           fi
           chmod 600 ~/.ssh/known_hosts
 
@@ -156,8 +171,65 @@ jobs:
             UserKnownHostsFile ~/.ssh/known_hosts
             StrictHostKeyChecking yes
             BatchMode yes
+            ConnectTimeout 15
+            ControlMaster auto
+            ControlPath ~/.ssh/cm-%C
+            ControlPersist 5m
+            ServerAliveInterval 30
+            ServerAliveCountMax 3
           EOF
           chmod 600 ~/.ssh/config
+
+      # Open the connection that every later ssh and rsync reuses. Runners
+      # rotate through many addresses, and an unlucky one meets a network drop
+      # or a rate limiter, which shows as "Connection timed out": try again.
+      # A refused key or a wrong host key stays wrong, and repeated failed
+      # logins can get the runner banned, so those stop at once.
+      - name: Connect
+        env:
+          SSH_DEBUG: ${{ (runner.debug == '1' || vars.DEPLOY_SSH_DEBUG == '1') && '1' || '' }}
+        run: |
+          log=~/.ssh/connect.log
+          verbose=()
+          if [ -n "$SSH_DEBUG" ]; then verbose=(-vv); fi
+          for attempt in 1 2 3; do
+            rm -f "$log"
+            if ssh "${verbose[@]}" -E "$log" -fN deploy-target; then break; fi
+            [ -n "$SSH_DEBUG" ] || cat "$log"
+            if grep -qE 'Permission denied|Host key verification failed' "$log"; then
+              echo "::error::The server refused the login, or its host key isn't the one in SSH_KNOWN_HOSTS. See 'Troubleshooting' in site-hosting's docs/server-setup.md."
+              exit 1
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::SSH connection attempt $attempt failed; retrying in 10s"
+              sleep 10
+            fi
+          done
+          # Stop here if no attempt got through, so that later steps don't each
+          # wait for a timeout of their own.
+          if ! ssh -O check deploy-target 2>/dev/null; then
+            echo "::error::Could not open an SSH connection to the server in 3 attempts. See 'Connection timed out' in site-hosting's docs/server-setup.md."
+            exit 1
+          fi
+
+      # On when the run has debug logging enabled, or the caller's variable
+      # DEPLOY_SSH_DEBUG is 1. Also after a failed connection, which is when it
+      # is needed.
+      - name: Debug SSH
+        if: ${{ !cancelled() && (runner.debug == '1' || vars.DEPLOY_SSH_DEBUG == '1') }}
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          echo "=== known_hosts fingerprints ==="
+          ssh-keygen -lf ~/.ssh/known_hosts || echo "(empty or invalid)"
+          echo "=== live server fingerprints ==="
+          ssh-keyscan -T 10 -p "${SSH_PORT:-22}" "$SSH_HOST" 2>/dev/null | ssh-keygen -lf - ||
+            echo "(scan failed)"
+          echo "=== last connection attempt ==="
+          tail -n 60 ~/.ssh/connect.log || true
+          echo "=== shared connection ==="
+          ssh -O check deploy-target || true
 
       - name: Write deploy stamp
         if: env.STAMP_FILE != ''
@@ -217,3 +289,7 @@ jobs:
               printf '### Vhost conf not applied\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
               ;;
           esac
+
+      - name: Close the SSH connection
+        if: always()
+        run: ssh -O exit deploy-target 2>/dev/null || true

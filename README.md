@@ -62,8 +62,18 @@ The secrets live in the site repo's `production` environment. GitHub still requi
 | `SSH_HOST` | Server host name or IP |
 | `SSH_USER` | The site's deploy user |
 | `SSH_KEY` | That user's private key |
-| `SSH_KNOWN_HOSTS` | The server's host keys, as printed by `site-setup.sh`. If it's missing, the job trusts whatever key the server presents and warns about it. |
+| `SSH_KNOWN_HOSTS` | The server's host keys, as printed by `site-setup.sh`. If it's missing, the job trusts whatever key the server presents, warns about it, and opens several more connections to ask for the keys. |
 | `SSH_PORT` | Optional, if not 22 |
+
+### Variables
+
+| Variable | Value |
+| --- | --- |
+| `DEPLOY_SSH_DEBUG` | Optional, in the site repo or its environment. `1` adds the **Debug SSH** step: host key fingerprints, expected and live, and a verbose log of the connection. Rerunning a job with debug logging does the same. The log can show the server's address, so unset it when you're done. |
+
+### The SSH connection
+
+The job opens one SSH connection and every step reuses it. It tries up to 3 times, 15 seconds each and 10 seconds apart, so a dropped connection doesn't fail the deploy; a refused key or a wrong host key stops it at once. If it still can't connect, see [Connection timed out](docs/server-setup.md#connection-timed-out).
 
 ## Versioning
 

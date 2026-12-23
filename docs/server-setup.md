@@ -193,12 +193,60 @@ Then remove the Traefik route and delete the repo's `production` environment.
 - `SSH_KEY` must hold the whole private key.
 - If sshd uses `AllowUsers` or `AllowGroups`, the user must be listed.
 
-**`Host key verification failed`.** The host in `SSH_KNOWN_HOSTS` must match `SSH_HOST` exactly. If the port isn't 22, the lines must start with `[host]:port`. To print them again, rerun `site-setup.sh` with the right `--ssh-host` and `--ssh-port`.
+**`Host key verification failed`.** The host in `SSH_KNOWN_HOSTS` must match `SSH_HOST` exactly. If the port isn't 22, the lines must start with `[host]:port`. To print them again, rerun `site-setup.sh` with the right `--ssh-host` and `--ssh-port`. If you use `ssh-keyscan` instead, check that it printed key lines and not only `#` comments: the old copy in Windows (`C:\Windows\System32\OpenSSH`) can fail against a recent server with `choose_kex: unsupported KEX method` and print no keys. Use the one in Git Bash or WSL.
 
 **`site-deploy-gate: refused: ...` in a deploy run.** The deploy key asked for something other than the workflow's upload or vhost check. Usually `deploy_path` isn't the directory `site-setup.sh` was run for (`/var/www/<name>`) or a directory under it. `sudo journalctl -t site-deploy-gate` shows what was asked. `refused: /usr/bin/rrsync is missing` means the server needs rsync 3.2.4 or newer (see [rsync and rrsync](#3-rsync-and-rrsync)).
+
+**`Connection timed out`.** See [below](#connection-timed-out).
 
 **rsync `Permission denied`, or Apache returns 403 after a deploy.** Something in the site directory has the wrong owner, group or mode, for example after copying files as root by hand. Rerun `site-setup.sh` to fix it.
 
 **A symlink in the site repo gives 403 or 404, or points to `/rsyncd-munged/...` on the server.** Deploys disable symlinks on purpose (see [What a deploy key can do](#what-a-deploy-key-can-do)). Commit a copy of the file instead.
 
 **A deployed file doesn't change on the site.** Check the rsync output in the run. Files matched by `exclude` aren't uploaded, and server copies of excluded files aren't deleted either.
+
+### Connection timed out
+
+`ssh: connect to host ... port ...: Connection timed out` in the **Connect** step means that packets were dropped before any login. The key and `SSH_KNOWN_HOSTS` aren't involved: a bad key fails at once with `Permission denied`, and a wrong host key with `Host key verification failed`. `Connection refused` is different too: the server answered, but nothing listens on that port.
+
+The workflow already works around the usual causes:
+
+- **One connection for the whole job.** Rate limiters such as `ufw limit ssh`, fail2ban and iptables' `recent` module drop an address that opens several connections in a short time, which shows as a timeout on the second or third one. The **Connect** step opens one connection (OpenSSH's `ControlMaster`), and the upload and the vhost check reuse it. Keepalives every 30 seconds hold it open.
+- **Three attempts**, with a 15-second timeout each and 10 seconds between them. GitHub's runners change addresses, and now and then one meets a network drop or a limiter.
+- **`SSH_KNOWN_HOSTS` avoids more connections.** Without it, the job runs `ssh-keyscan`, which opens about five of its own. Set the secret.
+
+A firewall rule of your own should count new connections, not traffic: the job is a single connection however much it uploads.
+
+If all three attempts fail, something is blocking the runner. Check in this order:
+
+1. **From your own machine**, is the port reachable at all? If this hangs too, the cause is the server or its network, not GitHub:
+
+   ```bash
+   nc -vz <host> <port>
+   ssh -v -o ConnectTimeout=10 <you>@<host> true
+   ```
+
+2. **The provider's firewall.** If your address connects and the runner's doesn't, look for a cloud firewall or security group that allows only some addresses. It is set in the provider's console, and no command on the server shows it. GitHub publishes its runners' ranges:
+
+   ```bash
+   curl -s https://api.github.com/meta | jq -r '.actions[]'
+   ```
+
+3. **fail2ban.** It writes firewall rules of its own, even when `ufw status` says `inactive`, and a ban that drops packets looks like a timeout. In its default `normal` mode the `sshd` jail counts only failed logins, which a working deploy doesn't have. In `aggressive`, `ddos` or `extra` mode it also counts connections closed before login, such as those of `ssh-keyscan`, and can ban a runner. Bans often last only 10 minutes, so the list may be empty by the time you look; check the mode too:
+
+   ```bash
+   sudo fail2ban-client status sshd
+   sudo grep -rE 'mode|maxretry|bantime|findtime' /etc/fail2ban/jail.local /etc/fail2ban/jail.d/
+   ```
+
+   Set the jail back to `normal`, or add GitHub's ranges to `ignoreip`. `normal` is the cleaner fix.
+
+4. **What sshd saw** when the job ran:
+
+   ```bash
+   sudo journalctl -u ssh --since '2 hours ago' | tail -40
+   ```
+
+   `Accepted publickey for deploy-...` means that the connection arrived, and the cause is elsewhere. No line from an unknown address at that time means that it was dropped on the way: go back to 2 and 3.
+
+For more detail, set the variable `DEPLOY_SSH_DEBUG` to `1` in the site repo, or rerun the job with debug logging. The **Debug SSH** step then shows the expected and live host key fingerprints and a verbose log of the last attempt.
