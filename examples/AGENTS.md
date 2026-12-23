@@ -6,7 +6,7 @@
      in the README.md next to this file. A CLAUDE.md next to it holds just "@AGENTS.md". -->
 
 This repo is (or contains) a static website deployed with [iva2k/site-hosting](https://github.com/iva2k/site-hosting):
-GitHub Actions upload it to its server, where Apache serves it on `127.0.0.1:8080` behind site-hosting's edge
+GitHub Actions upload it to its server, where Apache serves it on `127.0.0.1:880` behind site-hosting's edge
 (Traefik), which terminates TLS. The site's own values (domains, deploy user, what is deployed, anything unusual) are in
 the **README.md next to this file**; work is tracked in `TASKS.md` ([Backlog](#backlog-tasksmd-and-changelogmd)). How the server is run is in
 [This server](#this-server) below. Read all three before changing anything.
@@ -160,7 +160,7 @@ deploy, with their own installer. The README says how; never move it into the de
 Check a vhost on the server before any DNS or edge change, with the Host header and no TLS:
 
 ```bash
-curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' -H 'Host: www.<domain>' http://127.0.0.1:8080/
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' -H 'Host: www.<domain>' http://127.0.0.1:880/
 ```
 
 A name that reaches Apache without a vhost of its own gets Apache's first vhost, which is some other site unless the

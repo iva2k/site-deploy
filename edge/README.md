@@ -199,7 +199,7 @@ The shipped [`docker-compose.yml`](docker-compose.yml) already runs Traefik with
 
    ```apache
    # Was: Listen 80 + Listen 443
-   Listen 127.0.0.1:8080
+   Listen 127.0.0.1:880
    ```
 
    Disable any `:443` vhost (Apache no longer terminates TLS - Traefik does):
@@ -208,13 +208,15 @@ The shipped [`docker-compose.yml`](docker-compose.yml) already runs Traefik with
    sudo a2dissite default-ssl
    ```
 
-   Edit your existing vhosts so opening tags use `*:8080` (or `127.0.0.1:8080`). Then:
+   Edit your existing vhosts so opening tags use `*:880` (or `127.0.0.1:880`). A port below 1024, which only root may
+   bind: on a higher one any local account could listen while Apache is stopped and get every site's requests from the
+   edge. Then:
 
    ```bash
    sudo apachectl configtest && sudo systemctl reload apache2
    ```
 
-2. The `apache` catch-all router and service in [`dynamic/routes.yml`](dynamic/routes.yml) ship active by default - pointing at `http://127.0.0.1:8080`. If your Apache uses a different port, edit the URL in the `services.apache` block and save (Traefik hot-reloads).
+2. The `apache` catch-all router and service in [`dynamic/routes.yml`](dynamic/routes.yml) ship active by default - pointing at `http://127.0.0.1:880`. If your Apache uses a different port, edit the URL in the `services.apache` block and save (Traefik hot-reloads).
 
 3. Verify routes:
 
@@ -820,7 +822,7 @@ prod1:
   url: http://192.168.1.51:8080
 
 apache:
-  url: http://127.0.0.1:8080
+  url: http://127.0.0.1:880
   default_domain: example.com  # rewrite-Host fallback for hosts w/o DNS; "" to disable
   domains:
     - example.com              # shorthand: cert covers main + www. SAN

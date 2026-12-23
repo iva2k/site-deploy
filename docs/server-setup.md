@@ -1,6 +1,8 @@
 # Server setup
 
-This assumes Debian or Ubuntu with Apache 2.4 (the `/etc/apache2` layout and `a2ensite`). Apache listens on `127.0.0.1:8080`, and Traefik in front terminates TLS.
+This assumes Debian or Ubuntu with Apache 2.4 (the `/etc/apache2` layout and `a2ensite`). Apache listens on `127.0.0.1:880`, and Traefik in front terminates TLS. The port is below 1024, so only root may bind
+it: on a higher one any local account could listen while Apache is stopped, and the edge would hand it every site's
+requests.
 
 ## Once per server
 
@@ -12,7 +14,12 @@ From your machine, `python edge/deploy.py user@host --server-only` does steps 1 
 sudo a2enmod rewrite remoteip deflate expires
 ```
 
-In `/etc/apache2/ports.conf`, set `Listen 127.0.0.1:8080`. Remove `Listen 80` if nothing else needs it. Then run `sudo systemctl restart apache2`.
+In `/etc/apache2/ports.conf`, set `Listen 127.0.0.1:880`. Remove `Listen 80` if nothing else needs it. Then run `sudo systemctl restart apache2`.
+
+A server set up with the earlier `127.0.0.1:8080` moves without a break: add `Listen 127.0.0.1:880` next to it; deploy
+every site's vhost with both ports (`<VirtualHost *:8080 *:880>`); set the edge config's `apache.url` to
+`http://127.0.0.1:880` and deploy the edge; then drop 8080 from `ports.conf` and the vhosts. The edge's server step
+keeps whichever port `apache.url` names.
 
 ### 2. Put the scripts on the server
 
@@ -100,7 +107,7 @@ The script:
 
 ### 6. Route the site in Traefik
 
-Route `example.com` and `www.example.com` to `http://127.0.0.1:8080`: add the domain to `apache.domains` in the edge config and deploy it with [`edge/deploy.py`](../edge/README.md). Its certificate comes from the domain's `tls_mode`.
+Route `example.com` and `www.example.com` to `http://127.0.0.1:880`: add the domain to `apache.domains` in the edge config and deploy it with [`edge/deploy.py`](../edge/README.md). Its certificate comes from the domain's `tls_mode`.
 
 ## A second tree for a site
 

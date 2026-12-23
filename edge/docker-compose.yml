@@ -25,7 +25,7 @@ services:
     # Host networking: Traefik binds the host's :80 / :443 directly (no
     # Docker port-mapping NAT) and reaches host services through the
     # host's own loopback. This is what lets the apache catch-all in
-    # dynamic/routes.yml use `http://127.0.0.1:8080` even though Apache
+    # dynamic/routes.yml use `http://127.0.0.1:880` even though Apache
     # is bound loopback-only - from inside this container, 127.0.0.1
     # *is* the host. No extra_hosts gymnastics, no Apache rebinding.
     #

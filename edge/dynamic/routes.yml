@@ -5,7 +5,7 @@
 #   - apache: HostRegexp(`.+`) catch-all that fronts an Apache (or any
 #     HTTP backend) on the host's loopback. With the docker-compose.yml
 #     defaulting to network_mode: host, Traefik can reach Apache on
-#     127.0.0.1:8080 directly. Comment out the apache block (or change
+#     127.0.0.1:880 directly. Comment out the apache block (or change
 #     its service URL) if you don't have a host-side HTTP backend.
 #
 # Cert provisioning is per-router: each router's `tls.certResolver`
@@ -87,8 +87,9 @@ http:
           # 127.0.0.1 here = the edge host's loopback, because the Traefik
           # container runs with network_mode: host (see docker-compose.yml).
           # Match this to wherever Apache is actually listening (e.g.
-          # /etc/apache2/ports.conf says `Listen 127.0.0.1:8080`).
-          - url: "http://127.0.0.1:8080"
+          # /etc/apache2/ports.conf says `Listen 127.0.0.1:880`: below 1024,
+          # so no local account can take it while Apache is stopped).
+          - url: "http://127.0.0.1:880"
 
   # __APACHE_FALLBACK_MIDDLEWARE__
 

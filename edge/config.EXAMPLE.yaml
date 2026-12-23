@@ -84,8 +84,10 @@ prod1:
 apache:
   # Where Traefik forwards everything matched by the catch-all router.
   # 127.0.0.1 = the edge host's loopback (Traefik runs network_mode:
-  # host so it sees the host's own loopback, not the container's).
-  url: http://127.0.0.1:8080
+  # host so it sees the host's own loopback, not the container's). The
+  # server step makes Apache listen on this port: keep it below 1024, so that
+  # no local account can take it while Apache is stopped.
+  url: http://127.0.0.1:880
 
   # Optional fallback router for hosts WITHOUT a DNS record pointing
   # here (direct-IP probes, scanners with bogus Host headers, etc.).

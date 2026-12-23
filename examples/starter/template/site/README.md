@@ -2,7 +2,7 @@
 
 The static site for **<https://{{canonical}}>**: plain HTML and CSS, with no build step, JavaScript, cookies or
 third-party requests. It is deployed with [iva2k/site-hosting](https://github.com/iva2k/site-hosting): GitHub Actions
-upload it to the server, where Apache serves it on `127.0.0.1:8080` behind site-hosting's edge (Traefik), which
+upload it to the server, where Apache serves it on `127.0.0.1:880` behind site-hosting's edge (Traefik), which
 terminates TLS. Agents: read [AGENTS.md](AGENTS.md) first.
 
 ```text

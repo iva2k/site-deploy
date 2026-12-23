@@ -12,7 +12,8 @@ who can sudo, or as root. The steps:
      the ``-i`` key) if missing and adds it to the server's authorized_keys
      over one password login.
   2. The server step (skip with ``--no-server``): packages, Apache's modules
-     and its port behind the edge (127.0.0.1:8080), and this repo in
+     and its port behind the edge (127.0.0.1:880, or the port of the edge
+     config's apache.url), and this repo in
      /opt/site-hosting, cloned, or updated after you have read the incoming
      diff. It shows what it would change and asks first; a server that is set
      up needs nothing and asks nothing.
@@ -1022,7 +1023,7 @@ def render_routes(
         .replace("http://192.168.1.51:8080", prod1_url)
         .replace("__DEV1_RESOLVER__", dev1_resolver)
         .replace("__PROD1_RESOLVER__", prod1_resolver)
-        .replace("http://127.0.0.1:8080", apache_url)
+        .replace(APACHE_URL_DEFAULT, apache_url)
         .replace("    # __APACHE_ROUTERS__", apache_routers_replacement)
         .replace("    # __APACHE_FALLBACK_ROUTER__", fb_router)
         .replace("  # __APACHE_FALLBACK_MIDDLEWARE__", fb_mw)
@@ -1489,11 +1490,27 @@ def setup_key_login(
 
 SITE_HOSTING_DIR = "/opt/site-hosting"
 SITE_HOSTING_REPO = "https://github.com/iva2k/site-hosting.git"
+# Where the edge sends the apache routes, and so where Apache listens. Port 880
+# is below 1024, so only root may bind it: on a higher port (8080 before) any
+# local account could listen while Apache is stopped, and the edge would hand
+# it every site's requests, under the sites' certificates.
+APACHE_URL_DEFAULT = "http://127.0.0.1:880"
+
+
+def apache_listen(config: dict) -> str:
+    """The Listen the server step gives Apache: 127.0.0.1, on the port of the
+    edge config's apache.url, or of APACHE_URL_DEFAULT without one."""
+    url = normalize_url(str(config_get(config, "apache.url") or APACHE_URL_DEFAULT))
+    try:
+        port = urlparse(url).port
+    except ValueError:
+        port = None
+    return f"127.0.0.1:{port or urlparse(APACHE_URL_DEFAULT).port}"
 
 SERVER_SCRIPT_BODY = r"""
 PACKAGES="apache2 git rsync python3 ca-certificates"
 MODULES="rewrite remoteip deflate expires"
-LISTEN=127.0.0.1:8080
+# LISTEN (127.0.0.1:<port>) comes from build_server_script, from the edge config.
 PORTS=/etc/apache2/ports.conf
 # A Listen on port 80 (with or without a protocol), which the edge (Traefik) takes.
 LISTEN80='^[[:space:]]*Listen[[:space:]]+([^[:space:]]*:)?80([[:space:]]+[[:alnum:]]+)?[[:space:]]*$'
@@ -1517,14 +1534,14 @@ modules_off() {
   echo "${out# }"
 }
 
-# The address of every Listen on port 8080 in the files Apache reads.
-listens_8080() {
+# The address of every Listen on $LISTEN's port in the files Apache reads.
+listens_on_port() {
   cat -- "$PORTS" /etc/apache2/conf-enabled/*.conf /etc/apache2/sites-enabled/* 2>/dev/null |
-    sed -nE 's/^[[:space:]]*Listen[[:space:]]+([^[:space:]]+).*/\1/p' | grep -E '(^|:)8080$'
+    sed -nE 's/^[[:space:]]*Listen[[:space:]]+([^[:space:]]+).*/\1/p' | grep -E "(^|:)${LISTEN##*:}\$"
 }
 
 inspect() {
-  local uid missing off on8080 files
+  local uid missing off onport files
   uid=$(id -u)
   echo "set: uid=$uid"
   if [ "$uid" != 0 ]; then
@@ -1545,11 +1562,11 @@ inspect() {
   else
     off=$(modules_off)
     if [ -n "$off" ]; then echo "plan: enable Apache modules: $off"; else echo "ok: Apache modules: $MODULES"; fi
-    on8080=$(listens_8080 | tr '\n' ' ')
-    if [ -z "$on8080" ]; then
+    onport=$(listens_on_port | tr '\n' ' ')
+    if [ -z "$onport" ]; then
       echo "plan: ports.conf: add Listen $LISTEN, where the edge sends requests"
-    elif ! listens_8080 | grep -qxF "$LISTEN"; then
-      echo "warn: Apache listens on ${on8080% }, which other hosts may reach; the edge needs only $LISTEN"
+    elif ! listens_on_port | grep -qxF "$LISTEN"; then
+      echo "warn: Apache listens on ${onport% }, which other hosts may reach; the edge needs only $LISTEN"
     else
       echo "ok: Apache listens on $LISTEN"
     fi
@@ -1658,11 +1675,11 @@ apply() {
     echo "  enabled Apache module $m"
     restart=1
   done
-  if [ -z "$(listens_8080)" ] || grep -qsE "$LISTEN80" "$PORTS"; then
+  if [ -z "$(listens_on_port)" ] || grep -qsE "$LISTEN80" "$PORTS"; then
     backup=$PORTS.bak-$(date +%Y%m%d-%H%M%S)
     cp -p -- "$PORTS" "$backup" || { echo "error: could not back up $PORTS"; return 1; }
     sed -i -E "s/$LISTEN80/# &  # site-hosting: the edge (Traefik) takes :80/" "$PORTS"
-    if [ -z "$(listens_8080)" ]; then
+    if [ -z "$(listens_on_port)" ]; then
       printf '\n# site-hosting: Apache answers the edge, on this host only\nListen %s\n' "$LISTEN" >> "$PORTS"
     fi
     echo "  ports.conf: Listen $LISTEN, none on :80 (was $backup)"
@@ -1692,18 +1709,21 @@ apply() {
 """
 
 
-def build_server_script(mode: str, *, target: str = "", sudo_password: str | None = None) -> str:
+def build_server_script(
+    mode: str, *, target: str = "", sudo_password: str | None = None, listen: str = ""
+) -> str:
     """The server step's bash script for ``mode``: inspect, review or apply.
 
     inspect runs as the login user. review and apply hand the same functions
     to ``sudo bash -c``, with the password on sudo's stdin when sudo asks for
     one, or run them directly when the login user is root. ``target`` is the
     upstream commit the operator was shown: apply fast-forwards to it and no
-    further.
+    further. ``listen`` is Apache's Listen (apache_listen of the edge config).
     """
     body = "\n".join(
         [
             "set -u",
+            f"LISTEN={shlex.quote(listen or apache_listen({}))}",
             f"DIR={shlex.quote(SITE_HOSTING_DIR)}",
             f"REPO={shlex.quote(SITE_HOSTING_REPO)}",
             f"TARGET={shlex.quote(target)}",
@@ -1806,7 +1826,7 @@ def server_step(
     """
     print(f"\n=== Server: packages, Apache's port, {SITE_HOSTING_DIR} ===")
     cmd = [*ssh_prefix, tools.ssh, *sshopts, args.ssh_target, "bash", "-s"]
-    rc, out = run_captured_ssh(cmd, build_server_script("inspect"), timeout=120)
+    rc, out = run_captured_ssh(cmd, build_server_script("inspect", listen=getattr(args, "apache_listen", "")), timeout=120)
     report = parse_server_report(out)
     if "uid" not in report.values:
         print(f"  Couldn't inspect the server (exit {rc}):", file=sys.stderr)
@@ -1831,7 +1851,7 @@ def server_step(
 
     upstream = report.values.get("upstream", "")
     if upstream:
-        rc, out = run_captured_ssh(cmd, build_server_script("review", target=upstream, sudo_password=sudo_password))
+        rc, out = run_captured_ssh(cmd, build_server_script("review", target=upstream, sudo_password=sudo_password, listen=getattr(args, "apache_listen", "")))
         review = parse_server_report(out)
         if rc != 0 or review.diff is None:
             print(f"  Couldn't fetch the update into {SITE_HOSTING_DIR} (exit {rc}):", file=sys.stderr)
@@ -1857,7 +1877,7 @@ def server_step(
         print("  Server left as it is.")
         return 0, sudo_password
     print()
-    rc = run_streaming_ssh(cmd, build_server_script("apply", target=upstream, sudo_password=sudo_password))
+    rc = run_streaming_ssh(cmd, build_server_script("apply", target=upstream, sudo_password=sudo_password, listen=getattr(args, "apache_listen", "")))
     if rc != 0:
         print(f"\n  The server step failed (exit {rc}): see the lines above.", file=sys.stderr)
         return 1, sudo_password
@@ -2485,6 +2505,8 @@ def deploy_one(args: argparse.Namespace) -> int:
         print()
     # Recorded with the server, so a bare deploy.py uses the same config.
     args.config = config_path
+    # The server step's Apache Listen: the port the edge config sends Apache.
+    args.apache_listen = apache_listen(config)
 
     if args.render_only is not None:
         return _deploy(args, None, [], [], sudo_password=None, config=config)
@@ -2749,7 +2771,7 @@ def _deploy(
             ]
 
         apache_url = resolve_url_host(
-            normalize_url(config_get(config, "apache.url") or prompt("apache backend URL", "http://127.0.0.1:8080"))
+            normalize_url(config_get(config, "apache.url") or prompt("apache backend URL", APACHE_URL_DEFAULT))
         )
 
         # Fallback for hosts without DNS. Config can supply "" explicitly
