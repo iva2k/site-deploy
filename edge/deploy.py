@@ -131,7 +131,7 @@ Distro packages (no third-party repo, but the compose package's name varies):
     Ubuntu 22.04+:
         sudo apt-get install -y docker.io docker-compose-v2
     Debian 13+:
-        sudo apt-get install -y docker.io docker-compose
+        sudo apt-get install -y docker.io docker-cli docker-compose
     Debian 12: use the script above. Its docker-compose is the old v1,
         which 'docker compose' doesn't find, and it has no docker-compose-v2.
     Fedora 39+:

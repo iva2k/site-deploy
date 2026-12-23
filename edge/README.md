@@ -32,7 +32,7 @@ Each LAN target listens on plain HTTP at `:8080`. Traefik terminates TLS at the 
   sudo usermod -aG docker $USER    # takes effect at the next login, so at the next deploy
   ```
 
-  The distro's own packages work too on Ubuntu 22.04 and newer (`sudo apt-get install -y docker.io docker-compose-v2`) and on Debian 13 and newer (`sudo apt-get install -y docker.io docker-compose`). Debian 12 has no such package: its `docker-compose` is the old v1, which `docker compose` doesn't find, so use the script there.
+  The distro's own packages work too on Ubuntu 22.04 and newer (`sudo apt-get install -y docker.io docker-compose-v2`) and on Debian 13 and newer (`sudo apt-get install -y docker.io docker-cli docker-compose`: both only recommend `docker-cli`, which has the `docker` command). Debian 12 has no such package: its `docker-compose` is the old v1, which `docker compose` doesn't find, so use the script there.
 
 ## Setup
 
