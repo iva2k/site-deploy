@@ -1,7 +1,7 @@
 # Starter: a new static site
 
 `new-site.py` writes a complete site repo for site-hosting: one page and a 404 in plain HTML and CSS, the vhost conf,
-the deploy workflow, the shared [AGENTS.md](../AGENTS.md), and a backlog whose first sprint is the launch steps.
+the deploy and live check workflows, the shared [AGENTS.md](../AGENTS.md), and a backlog whose first sprint is the launch steps.
 
 ```bash
 # A site at the root of its own repo, with two domains that redirect to it
@@ -47,5 +47,7 @@ What it starts from:
   every visit and caches assets for a week, compresses text, and logs the visitor's address instead of the edge's. It
   allows no `.htaccess` and follows no symlink, so an uploaded link can't serve files from outside the site. HSTS starts at one day: with HSTS, visitors can't click past an expired certificate, so the
   backlog raises it to a year after the first renewal.
-- **The workflow** calls `deploy-rsync.yml@v1` and writes a deploy stamp outside the DocumentRoot. A site in a folder
+- **Deploy** calls `deploy-rsync.yml@v1` and writes a deploy stamp outside the DocumentRoot. A site in a folder
   deploys only when that folder or the workflow changes.
+- **Check live site** calls `check-site.yml@v1` to compare the canonical page with the deployed `html/index.html`.
+  It starts out manual. The Launch sprint enables automatic checks once the site is reachable from outside.

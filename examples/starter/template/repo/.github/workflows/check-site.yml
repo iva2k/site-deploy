@@ -1,0 +1,24 @@
+name: Check live site
+
+on:
+  # Uncomment after checking https://{{canonical}}/ from outside (Launch sprint).
+  # workflow_run:
+  #   workflows: [Deploy]
+  #   types: [completed]
+  #   branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    concurrency:
+      group: check-live-site
+      cancel-in-progress: true
+    uses: iva2k/site-hosting/.github/workflows/check-site.yml@v1
+    with:
+      url: https://{{canonical}}/
+      file: {{site_path}}html/index.html
+      ref: ${{ github.event.workflow_run.head_sha || github.sha }}

@@ -46,6 +46,10 @@ Pushing a change {{#if in_folder}}under `{{site_root}}/` {{/if}}to `main` deploy
 shared workflow, which uploads the site root to `/var/www/{{domain}}/` with rsync and deletes files that are gone from
 the repo. Commit no symlinks: the server doesn't follow them.
 
+Once enabled during launch, **Check live site** runs after each successful deploy on `main`. It compares
+`https://{{canonical}}/` with `{{site_path}}html/index.html` at the deployed commit. You can also run the check
+manually from Actions without uploading anything.
+
 `{{domain}}.conf` is uploaded but not installed: whoever can change Apache's config can run commands as root, and the
 deploy key must not be able to. After a push that changes it, the run warns **Vhost conf not applied**, and an admin
 installs it on the server after reading the diff it shows:

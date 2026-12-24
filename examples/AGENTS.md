@@ -150,6 +150,11 @@ site's deploy user `deploy-<domain-with-dashes>`, which has no sudo and can writ
 files that are gone from the repo, except files matched by `exclude`. `.htaccess` takes effect at once, within what the vhost's
 `AllowOverride` permits (`None` in the starter's conf, which keeps every rule in the reviewed conf).
 
+**Check live site** runs separately once enabled. After a successful deploy on `main`, it compares the canonical
+HTTPS response with a file at the deployed commit. A red check leaves the successful deploy green. Nothing was
+rolled back. Read the check's job summary for the URL, commit and each attempt's result. Run it manually to
+check the selected ref again without deploying.
+
 **Vhost conf:** a deploy uploads it but Apache does not read it, because whoever controls Apache config controls root.
 After a push that changes it, the run warns **Vhost conf not applied**. The user installs it on the server, reviewing
 the diff it shows:
@@ -206,6 +211,8 @@ In this order; each step's details are in the repo that owns it.
    returns the server's address before the edge requests a certificate: Let's Encrypt limits retries after failures.
 6. **Check from outside:** `https://` on every name gives the same codes as step 4. `000` means the certificate isn't
    ready yet: look at the edge's Traefik log.
+7. **Enable Check live site** by uncommenting the `workflow_run` block in `.github/workflows/check-site.yml`.
+   Check the first run against the canonical URL.
 
 <!-- ===== This server: below this line, this repo's own part; above it, site-hosting's examples/AGENTS.md. ===== -->
 

@@ -1,16 +1,17 @@
 # site-hosting
 
-Shared hosting for static sites that Apache serves from one server behind Traefik. Sites are published from GitHub Actions with rsync over SSH; Traefik terminates TLS and routes each domain to Apache. Each site repo keeps its own content and vhost conf. This repo holds the workflow they call, the server scripts they share, and the edge stack in front of them. Nothing server-specific lives here: the server's own edge config and secrets stay with whoever runs it.
+Shared hosting for static sites that Apache serves from one server behind Traefik. Sites are published from GitHub Actions with rsync over SSH; Traefik terminates TLS and routes each domain to Apache. Each site repo keeps its own content and vhost conf. This repo holds the workflows they call, the server scripts they share, and the edge stack in front of them. Nothing server-specific lives here: the server's own edge config and secrets stay with whoever runs it.
 
 ## What's here
 
 | Path | What it is |
 | --- | --- |
 | [`.github/workflows/deploy-rsync.yml`](.github/workflows/deploy-rsync.yml) | Reusable workflow that site repos call to deploy |
+| [`.github/workflows/check-site.yml`](.github/workflows/check-site.yml) | Reusable workflow that compares a live HTTPS response with a file at the deployed commit |
 | [`scripts/site-setup.sh`](scripts/site-setup.sh) | Server: creates or repairs a site's deploy user, directory and SSH key |
 | [`scripts/site-deploy-gate.sh`](scripts/site-deploy-gate.sh) | Server: each deploy key's forced command, which lets through only the workflow's upload into the site's directory and its vhost check |
 | [`scripts/site-apply-conf.sh`](scripts/site-apply-conf.sh) | Server: installs a site's vhost conf after you've reviewed it |
-| [`examples/starter/`](examples/starter/README.md) | `new-site.py` and its template: a new site repo with its page, vhost conf, deploy workflow, AGENTS.md and a backlog of the launch steps |
+| [`examples/starter/`](examples/starter/README.md) | `new-site.py` and its template: a new site repo with its page, vhost conf, deploy and live check workflows, AGENTS.md and a backlog of the launch steps |
 | [`examples/AGENTS.md`](examples/AGENTS.md) | Instructions for coding agents in site repos: the shared part above its "This server" marker, which each site repo keeps unchanged and completes with its own server section |
 | [`docs/server-setup.md`](docs/server-setup.md) | Server prerequisites, adding a site or a second tree, key rotation, what a deploy key can do, troubleshooting |
 | [`edge/`](edge/README.md) | The edge: Traefik with Let's Encrypt (HTTP-01 and DNS-01), routes to Apache and LAN hosts, and `deploy.py`, which sets up the server over SSH (key login, packages, Apache's port, `/opt/site-hosting`) and then renders and pushes the edge from an instance config (`--config`, `--env-file`) |
@@ -75,9 +76,45 @@ The secrets live in the site repo's `production` environment. GitHub still requi
 
 The job opens one SSH connection and every step reuses it. It tries up to 3 times, 15 seconds each and 10 seconds apart, so a dropped connection doesn't fail the deploy; a refused key or a wrong host key stops it at once. If it still can't connect, see [Connection timed out](docs/server-setup.md#connection-timed-out).
 
+## Check the live site
+
+**Check live site** runs separately after a successful **Deploy** on `main`. A green deploy and a red check mean the upload succeeded but the runner couldn't get the expected page over HTTPS. The check changes nothing on the server and rolls nothing back.
+
+In the site repo, add `.github/workflows/check-site.yml`. Set `workflows` to the deploy workflow's `name`, `url` to the canonical URL that returns HTTP 200 directly, and `file` to the matching file **from the repo root** (for example, `web/html/index.html` for a site in `web/`). The [starter](examples/starter/template/repo/.github/workflows/check-site.yml) leaves the `workflow_run` block commented out until you've installed the vhost, set up DNS and the edge, and opened the site from outside.
+
+```yaml
+name: Check live site
+
+on:
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    concurrency:
+      group: check-live-site
+      cancel-in-progress: true
+    uses: iva2k/site-hosting/.github/workflows/check-site.yml@v1
+    with:
+      url: https://www.example.com/
+      file: html/index.html
+      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+```
+
+The check needs no secrets or SSH. It checks out only `file` at the deploy's commit and compares the response body byte for byte, without following redirects. It tries up to five times, waiting ten seconds between attempts. Open the job summary for the URL, commit and each attempt's result. The final error identifies a DNS, connection or certificate failure, an unexpected redirect or HTTP status, or content that differs from the commit.
+
+A newer check cancels a running one. To check again without uploading, use **Actions → Check live site → Run workflow**. A manual run compares against the selected ref, which may have moved since the last successful deploy.
+
 ## Versioning
 
-Site repos call `@v1`, a tag that moves forward through compatible changes. To change the workflow:
+Site repos call `@v1`, a tag that moves forward through compatible changes. To change either workflow:
 
 1. Push the change to a branch, point one site's caller at it (`@my-branch`), and deploy that site.
 2. Merge, then move the tag:
