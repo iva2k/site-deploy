@@ -101,6 +101,13 @@ can read and write and that people edit by hand. Keep to it exactly: a tool pars
   an account, a payment, a secret, a sign-in), `[IDEA]`. Everything after ` #### ` is the details, still on the
   same line: write line breaks as ` / `. `blocked_by` lists the IDs that must be done first, comma-separated. Refer to
   a task as `[#012]`.
+- **Blockers in other repos:** when a task waits for another repo's task, `blocked_by` lists that task as
+  `<name>#<id>`, next to this file's own IDs: `009, example.com#012, owner/repo#034`. `<name>` is the site's main
+  domain if the other backlog is a site's, else the repo's `owner/repo`. Always list such a blocker there, not only in
+  the title or details; where the text mentions another repo's task, use the same form.
+  - Before starting the task, look the blocker up in the other repo's backlog. A tool that reads this file can't see
+    it and counts it as open, so remove the entry once that task is done.
+  - When you finish a task that another repo's task waits for, tell the user which one it unblocks.
 - **Spacing:** one blank line between task rows, between changelog lines, and before and after every header and
   preamble paragraph, and never two in a row. A row wraps to several lines on screen; the blank line keeps rows
   apart for a reader, and Markdown renders it the same.
