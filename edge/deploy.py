@@ -52,6 +52,7 @@ Usage:
     python deploy.py user@edge-host --remote-dir '~/site-edge' --no-up  # quote ~ for the server
     python deploy.py edge-host -i ~/.ssh/id_ed25519 -p 2222
     python deploy.py edge-host --reuse                 # keep remote .env / routes.yml
+    python deploy.py edge-host --logs                  # follow Traefik's log after the deploy
     python deploy.py edge-host --no-multiplex          # one prompt per command
     python deploy.py edge-host --config ../other/config.yaml --env-file /tmp/edge.env
     python deploy.py edge-host --config config.yaml --render-only out/   # write files locally, no SSH
@@ -2326,7 +2327,7 @@ def deploy_all(args: argparse.Namespace) -> int:
         one.env_file = Path(rec["env_file"]) if rec.get("env_file") else None
         one.reuse = args.reuse or bool(rec.get("reuse"))
         one.no_server = args.no_server or bool(rec.get("no_server"))
-        one.no_logs = True
+        one.logs = False
         try:
             rc = deploy_one(one)
         except SystemExit as e:
@@ -2387,7 +2388,13 @@ def main() -> int:
         help="set up key login and run the server step, then stop: no edge deploy",
     )
     parser.add_argument("--no-up", action="store_true", help="skip 'docker compose up -d' on the remote")
-    parser.add_argument("--no-logs", action="store_true", help="don't tail traefik logs after bring-up")
+    parser.add_argument(
+        "--logs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="after the bring-up, follow Traefik's log until Ctrl-C (default: --no-logs, return once the deploy is done). "
+        "A run over every recorded server never follows it",
+    )
     parser.add_argument(
         "--no-multiplex",
         action="store_true",
@@ -3004,11 +3011,13 @@ def _deploy(
         print(f"  ssh {args.ssh_target} 'cd {args.remote_dir} && docker compose up -d'")
         return 0
 
-    if args.no_logs:
+    if not args.logs:
+        print("\nDeploy finished. To follow Traefik's log, deploy with --logs, or run:")
+        print(f"  ssh {args.ssh_target} 'cd {args.remote_dir} && docker compose logs -f --tail=50 traefik'")
         return 0
 
     print("\nDeploy finished. Following the live Traefik log, which runs until you press Ctrl-C.")
-    print("Ctrl-C stops only this view; Traefik keeps running. Pass --no-logs to skip it.\n")
+    print("Ctrl-C stops only this view; Traefik keeps running.\n")
     try:
         subprocess.run(
             [

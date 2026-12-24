@@ -68,7 +68,7 @@ Useful flags:
 | `--list`                 | List the servers in `servers.json`, which a bare `deploy.py` deploys.         |
 | `--forget`               | Remove the target from `servers.json`.                                        |
 | `--no-up`                | Push files only; don't run `docker compose up -d`.                            |
-| `--no-logs`              | Bring up the stack but don't tail Traefik logs.                               |
+| `--logs`                 | Follow Traefik's log after the deploy, until Ctrl-C. Off by default.          |
 | `--no-multiplex`         | Disable SSH connection multiplexing (one auth prompt per ssh command).        |
 | `--force-multiplex`      | Force multiplexing even when auto-disabled (Windows native OpenSSH).          |
 | `--config <file>`        | Instance config (answers the interview). Default: `config.yaml` next to `deploy.py`. |
