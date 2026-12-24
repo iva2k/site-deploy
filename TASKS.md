@@ -44,6 +44,10 @@ Status: id | priority | title #### description | blocked_by
 
 ## Todo
 
+### [Sprint7] Edge deploys that return when they are done
+
+* [ ] 014 | P3 | [FEATURE] `edge/deploy.py`: follow Traefik's log only when asked (`--logs`), not by default. #### After a deploy, `deploy.py` runs `docker compose logs -f --tail=50 traefik` on the server and stays there until Ctrl-C; `--no-logs` skips it, and a deploy to several servers already sets it. So a deploy run from a script, a wrapper or an agent does not return by itself: the caller has to find and kill the ssh process, long after the deploy finished. Make following opt-in: `--logs` follows as today; without it, `deploy.py` prints that the deploy finished and how to follow the log (`--logs`, or `docker compose logs -f traefik` in the remote dir), and exits. argparse's `BooleanOptionalAction` makes `--logs` and `--no-logs` a pair with the default off, so callers that pass `--no-logs` keep working. Update `edge/README.md`'s option table and the finish message. Check: a deploy with neither option returns once Traefik is up; `--logs` follows as before; `--no-logs` returns. |
+
 ### [Bugs]
 
-* [ ] 014 | P5 | _next_id: duplicate this line for a new task and bump this id |
+* [ ] 015 | P5 | _next_id: duplicate this line for a new task and bump this id |
