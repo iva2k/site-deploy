@@ -105,6 +105,8 @@ The script asks for: Let's Encrypt email, `dev1` public hostname + LAN target UR
 
 Before pushing, the script checks that `docker` and `docker compose` are usable on the remote. If either is missing it prints how to install them (Docker's `get.docker.com` script, and the distro packages for Ubuntu, Debian 13, Fedora and Arch) and aborts.
 
+After the bring-up, the script checks for a few seconds that Traefik stays up. If it stopped or keeps restarting, for example on a bad flag, the deploy shows the errors from its log and fails. Problems that leave Traefik running, such as a certificate that isn't issued, don't fail the deploy: read the log highlights it prints, or follow the log with `--logs`.
+
 Every remote file a deploy overwrites, with or without `--reuse`, is backed up first to `<file>.bak-YYYYmmdd-HHMMSS` - re-deploying never silently destroys hand edits. If a backup fails, the deploy stops before it pushes anything. Backups are readable only by the deploying user, and every deploy sets `.env` and its backups to mode `600`, since they hold the DNS provider's API key and the dashboard's credentials; this also repairs an install whose `.env` an older deploy left readable by every account.
 
 To re-deploy preserving the on-server `.env` and `routes.yml` (e.g. just to push an updated `docker-compose.yml` or restart the stack), use `--reuse`:

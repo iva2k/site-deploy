@@ -1047,6 +1047,16 @@ def ssh_args(identity: str | None, port: int | None) -> list[str]:
     return out
 
 
+def ssh_command_hint(args: argparse.Namespace) -> str:
+    """The ``ssh ...`` command to print for the user, with the ``-i`` and ``-p`` this run uses."""
+    cmd = ["ssh"]
+    if args.identity:
+        cmd += ["-i", str(args.identity)]
+    if args.port:
+        cmd += ["-p", str(args.port)]
+    return shlex.join([*cmd, args.ssh_target])
+
+
 def run(cmd: list[str]) -> None:
     """Print and execute a command, raising CalledProcessError on non-zero exit."""
     print(f"  $ {' '.join(cmd)}")
@@ -1916,7 +1926,8 @@ def build_unified_deploy_script(
          older deploy left them readable.
       5. ``docker compose up -d`` (unless ``no_up``).
       6. Post-launch: container status, port mappings, host listeners,
-         HTTP probes, recent traefik log entries.
+         HTTP probes, recent traefik log entries. Exits 32 when Traefik
+         isn't running, or has restarted, a few seconds after the start.
 
     All in one bash session = one ssh authentication for the whole
     deploy. ``files`` is a list of ``(remote_relpath, content_bytes)``
@@ -2115,6 +2126,7 @@ def build_unified_deploy_script(
         add("fi")
         add("NAME=$(docker inspect --format='{{.Name}}' \"$TRAEFIK_ID\" | sed 's|^/||')")
         add("STATUS=$(docker inspect --format='{{.State.Status}}' \"$TRAEFIK_ID\")")
+        add("RESTARTS=$(docker inspect --format='{{.RestartCount}}' \"$TRAEFIK_ID\")")
         add('echo "  $NAME: $STATUS"')
         add('echo "  ports: $(docker port "$TRAEFIK_ID" | paste -s -d, -)"')
         add("")
@@ -2136,6 +2148,11 @@ def build_unified_deploy_script(
         add("done")
         add("")
 
+        # A Traefik that exits on a bad config is "running" right after the
+        # bring-up, then Docker restarts it over and over: look again later.
+        add("sleep 5")
+        add("STATUS=$(docker inspect --format='{{.State.Status}}' \"$TRAEFIK_ID\")")
+        add("RESTARTS_NOW=$(docker inspect --format='{{.RestartCount}}' \"$TRAEFIK_ID\")")
         add('echo "=== post-launch: traefik log highlights ==="')
         add(
             'docker logs --tail=200 "$TRAEFIK_ID" 2>&1'
@@ -2143,8 +2160,8 @@ def build_unified_deploy_script(
             " | tail -25 | sed 's/^/  /' || true"
         )
         add("")
-        add('if [ "$STATUS" != "running" ]; then')
-        add('    echo "  FAIL: container is not in running state"')
+        add('if [ "$STATUS" != "running" ] || [ "$RESTARTS_NOW" != "$RESTARTS" ]; then')
+        add('    echo "  FAIL: container is not running steadily (state: $STATUS, restarts: $RESTARTS -> $RESTARTS_NOW)"')
         add("    exit 32")
         add("fi")
         add("")
@@ -2980,13 +2997,13 @@ def _deploy(
     if rc == 31:
         print(
             "\n  Traefik service was not found after 'docker compose up -d'.\n"
-            f"  Try: ssh {args.ssh_target} 'cd {args.remote_dir} && docker compose down && docker compose up -d'",
+            f"  Try: {ssh_command_hint(args)} 'cd {args.remote_dir} && docker compose down && docker compose up -d'",
             file=sys.stderr,
         )
         return 1
     if rc == 32:
         print(
-            "\n  Traefik container is present but not in 'running' state.\n"
+            "\n  Traefik started but doesn't stay up: it stopped, or keeps restarting.\n"
             "  The filtered log block above should show the cause.",
             file=sys.stderr,
         )
@@ -2998,7 +3015,7 @@ def _deploy(
         print(
             "\n  ssh transport-level failure during the unified deploy.\n"
             "  Causes: ISP / fail2ban / network blip. Verify SSH manually:\n"
-            f"    ssh {args.ssh_target} true",
+            f"    {ssh_command_hint(args)} true",
             file=sys.stderr,
         )
         return 1
@@ -3008,12 +3025,12 @@ def _deploy(
 
     if args.no_up:
         print("\nFiles pushed; bring-up skipped (--no-up). To start the stack:")
-        print(f"  ssh {args.ssh_target} 'cd {args.remote_dir} && docker compose up -d'")
+        print(f"  {ssh_command_hint(args)} 'cd {args.remote_dir} && docker compose up -d'")
         return 0
 
     if not args.logs:
         print("\nDeploy finished. To follow Traefik's log, deploy with --logs, or run:")
-        print(f"  ssh {args.ssh_target} 'cd {args.remote_dir} && docker compose logs -f --tail=50 traefik'")
+        print(f"  {ssh_command_hint(args)} 'cd {args.remote_dir} && docker compose logs -f --tail=50 traefik'")
         return 0
 
     print("\nDeploy finished. Following the live Traefik log, which runs until you press Ctrl-C.")
