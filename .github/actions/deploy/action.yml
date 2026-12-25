@@ -1,0 +1,73 @@
+name: Deploy (rsync)
+description: Upload the caller's site over SSH
+inputs:
+  deploy_path:
+    description: "Absolute directory on the server, e.g. /var/www/example.com"
+    required: true
+  source:
+    description: "Directory of the repository whose contents are uploaded. If it is a subdirectory, only it (and files at the repository root) is checked out, so other files in the repository never reach the runner."
+    default: .
+  exclude:
+    description: "Extra rsync exclude patterns, one per line"
+  vhost_conf:
+    description: "Vhost conf, relative to source (e.g. example.com.conf). After the upload, the job warns if it differs from the installed copy in /etc/apache2/sites-available."
+  stamp_file:
+    description: "If set, a JSON deploy stamp (sha, ref, time, run_url, repository) is written at this path, relative to source, and uploaded with the site. Keep it outside the DocumentRoot."
+  environment:
+    description: "GitHub environment that holds the SSH secrets"
+    default: production
+  ssh_host:
+    description: "SSH host name or IP"
+  ssh_user:
+    description: "Deploy user"
+  ssh_key:
+    description: "Private deploy key"
+  ssh_port:
+    description: "SSH port"
+  ssh_known_hosts:
+    description: "Pinned SSH host keys"
+  deploy_ssh_debug:
+    description: "Set to 1 for SSH diagnostics"
+
+runs:
+  using: composite
+  steps:
+    - name: Check inputs
+      id: validate
+      shell: bash
+      env:
+        DEPLOY_PATH: ${{ inputs.deploy_path }}
+        SOURCE_DIR: ${{ inputs.source }}
+        VHOST_CONF: ${{ inputs.vhost_conf }}
+        STAMP_FILE: ${{ inputs.stamp_file }}
+      run: bash "$GITHUB_ACTION_PATH/validate.sh"
+
+    # With a subdirectory source, checkout filters out blobs outside the site.
+    - uses: actions/checkout@v5
+      with:
+        persist-credentials: false
+        sparse-checkout: ${{ steps.validate.outputs.sparse }}
+
+    - name: Configure SSH
+      shell: bash
+      env:
+        SSH_HOST: ${{ inputs.ssh_host }}
+        SSH_USER: ${{ inputs.ssh_user }}
+        SSH_PORT: ${{ inputs.ssh_port }}
+        SSH_KEY: ${{ inputs.ssh_key }}
+        SSH_KNOWN_HOSTS: ${{ inputs.ssh_known_hosts }}
+        ENVIRONMENT: ${{ inputs.environment }}
+      run: bash "$GITHUB_ACTION_PATH/configure.sh"
+
+    - name: Connect, upload and check the vhost conf
+      shell: bash
+      env:
+        SSH_HOST: ${{ inputs.ssh_host }}
+        SSH_PORT: ${{ inputs.ssh_port }}
+        SSH_DEBUG: ${{ (runner.debug == '1' || inputs.deploy_ssh_debug == '1') && '1' || '' }}
+        DEPLOY_PATH: ${{ steps.validate.outputs.path }}
+        SOURCE_DIR: ${{ inputs.source }}
+        EXTRA_EXCLUDE: ${{ inputs.exclude }}
+        VHOST_CONF: ${{ inputs.vhost_conf }}
+        STAMP_FILE: ${{ inputs.stamp_file }}
+      run: bash "$GITHUB_ACTION_PATH/deploy.sh"

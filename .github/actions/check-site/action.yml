@@ -1,0 +1,36 @@
+name: Check live site
+description: Compare a live HTTPS response with the caller's commit
+inputs:
+  url:
+    description: "Canonical HTTPS URL to request without following redirects"
+    required: true
+  file:
+    description: "Expected response body, relative to the repository root"
+    required: true
+  ref:
+    description: "Deployed commit SHA"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Validate the URL and file
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        FILE: ${{ inputs.file }}
+      run: bash "$GITHUB_ACTION_PATH/validate.sh"
+
+    - uses: actions/checkout@v5
+      with:
+        ref: ${{ inputs.ref }}
+        sparse-checkout: /${{ inputs.file }}
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+
+    - name: Compare the live response with the commit
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        FILE: ${{ inputs.file }}
+      run: bash "$GITHUB_ACTION_PATH/check.sh"
