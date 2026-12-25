@@ -35,7 +35,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
-      - run: python -m venv .venv && .venv/bin/python -m pip install -U pip && .venv/bin/python -m pip install -e . --group dev
+      - run: ./code --no-open
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: poe check
@@ -66,8 +66,13 @@ jobs:
         with:
           name: distributions
           path: dist
-      - run: python -m pip install PyYAML
-      - run: python tests/wheel.py
+      - if: runner.os == 'Windows'
+        run: |
+          .\code.ps1 --no-open
+          .\code.cmd --no-open
+          .\.venv\Scripts\poe wheel
+      - if: runner.os == 'Linux'
+        run: ./code --no-open && .venv/bin/poe wheel
 
   test:
     name: Test

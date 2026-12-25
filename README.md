@@ -124,6 +124,15 @@ The check needs no secrets or SSH. It checks out only `file` at the deploy's com
 
 A newer check cancels a running one. To check again without uploading, use **Actions → Check live site → Run workflow**. A manual run compares against the selected ref, which may have moved since the last successful deploy.
 
+## Develop
+
+Run ./code in Bash or .\code in PowerShell or cmd. It creates .venv, installs the editable package
+and dev group, and opens VS Code with that environment active. Use --no-open for setup alone or
+--setup to reinstall. A change to pyproject.toml triggers the next install automatically.
+Install ShellCheck and actionlint on PATH. Run poe for the available tasks, poe check for static checks,
+poe test for unit tests, and poe local-ci for the full suite (requires Docker Compose and Bash).
+Outside the environment use .venv/bin/poe or .venv\Scripts\poe.
+
 ## Testing
 
 Run `python tests/run.py` with Python 3 and Docker Compose on Linux or Windows with Docker Desktop set to Linux containers. The first run downloads the images and builds an Ubuntu client and server. The suite generates a starter site, deploys it twice through SSH, and checks HTTPS through Traefik and Apache. It also tests failed uploads, retries and errors. No server credentials or public DNS records are needed.
