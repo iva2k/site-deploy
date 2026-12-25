@@ -1,0 +1,40 @@
+services:
+  server:
+    image: ${COMPOSE_PROJECT_NAME}-ubuntu
+    build:
+      context: ..
+      dockerfile: tests/Dockerfile
+    command: bash tests/server.sh
+    volumes:
+      - edge:/edge
+      - credentials:/credentials
+    networks:
+      default:
+        aliases: [example.test, www.example.test]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "read -r name < /proc/1/comm && [[ $$name == sshd ]]"]
+      interval: 1s
+      retries: 30
+  traefik:
+    image: traefik:v3.8.3
+    network_mode: service:server
+    depends_on:
+      server:
+        condition: service_healthy
+    volumes:
+      - edge:/edge:ro
+    command:
+      - --entrypoints.websecure.address=:443
+      - --providers.file.directory=/edge/dynamic
+  client:
+    image: ${COMPOSE_PROJECT_NAME}-ubuntu
+    command: sleep infinity
+    volumes:
+      - credentials:/credentials:ro
+    environment:
+      CURL_CA_BUNDLE: /credentials/ca.pem
+      NO_PROXY: "*"
+
+volumes:
+  edge:
+  credentials:

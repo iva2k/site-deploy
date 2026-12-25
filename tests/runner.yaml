@@ -1,0 +1,6 @@
+# Only the GitHub runner needs to reach the containers from outside Compose.
+services:
+  server:
+    ports:
+      - "127.0.0.1::22"
+      - "127.0.0.1::443"

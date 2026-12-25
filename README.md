@@ -112,6 +112,14 @@ The check needs no secrets or SSH. It checks out only `file` at the deploy's com
 
 A newer check cancels a running one. To check again without uploading, use **Actions → Check live site → Run workflow**. A manual run compares against the selected ref, which may have moved since the last successful deploy.
 
+## Testing
+
+Run `python tests/run.py` with Python 3 and Docker Compose on Linux or Windows with Docker Desktop set to Linux containers. The first run downloads the images and builds an Ubuntu client and server. The suite generates a starter site, deploys it twice through SSH, and checks HTTPS through Traefik and Apache. It also tests failed uploads, retries and errors. No server credentials or public DNS records are needed.
+
+For separate steps, run `python tests/run.py up`, `python tests/run.py test` and `python tests/run.py down`. A failed start or test cleans up automatically. Run `down` after a successful split run or an interrupted session. The one-command run always tears down the stack.
+
+[CI](.github/workflows/ci.yml) runs the same suite and exercises both composite actions on the runner. Only the runner publishes ports, on loopback. Lint checks the workflows and both starter layouts with the live check disabled and enabled.
+
 ## Versioning
 
 Site repos call `@v1`, a tag that moves forward through compatible changes. To change either workflow:

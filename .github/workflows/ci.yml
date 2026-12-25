@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: shellcheck scripts/*.sh .github/actions/*/*.sh tests/*.sh tests/systemctl tests/bin/* tests/fail/*
+      - run: python3 -m py_compile edge/deploy.py tests/*.py
+      - name: Lint workflows and both starter layouts
+        run: bash tests/lint.sh
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          cat /etc/os-release
+          curl --version
+      - name: Start the throwaway server
+        id: stack
+        run: python3 tests/run.py up
+      - name: Exercise the scripts against the server
+        run: |
+          chmod +x tests/bin/sleep
+          python3 tests/run.py test
+      - name: Route the runner to the test stack
+        run: |
+          echo '127.0.0.1 www.example.test # site-hosting-test' | sudo tee -a /etc/hosts
+          mkdir -p ~/.ssh
+          for file in id_deploy config known_hosts; do
+            if [[ -f ~/.ssh/"$file" ]]; then mv ~/.ssh/"$file" "$RUNNER_TEMP/$file.orig"; fi
+            ln -s "$RUNNER_TEMP/site-hosting-test/$file" ~/.ssh/"$file"
+          done
+      # Each checkout can replace the workspace, including tests/run.py.
+      - name: Deploy the committed page
+        uses: $/.github/actions/deploy
+        with:
+          deploy_path: /var/www/example.test
+          source: tests/site
+          ssh_host: www.example.test
+          ssh_user: deploy-example-test
+          ssh_port: ${{ steps.stack.outputs.ssh }}
+          ssh_key: ${{ steps.stack.outputs.key }}
+          ssh_known_hosts: ${{ steps.stack.outputs.hosts }}
+      - name: Check the page at the tested commit
+        uses: $/.github/actions/check-site
+        env:
+          CURL_CA_BUNDLE: ${{ runner.temp }}/site-hosting-test/ca.pem
+        with:
+          url: https://www.example.test:${{ steps.stack.outputs.https }}/
+          file: tests/site/html/index.html
+          ref: ${{ github.sha }}
+      - name: Remove the stack and runner mapping
+        if: always()
+        run: |
+          status=0
+          sudo sed -i '/ # site-hosting-test$/d' /etc/hosts || status=1
+          for file in id_deploy config known_hosts; do
+            if [[ $(readlink ~/.ssh/"$file") == "$RUNNER_TEMP/site-hosting-test/$file" ]]; then
+              unlink ~/.ssh/"$file" || status=1
+            fi
+            if [[ -f "$RUNNER_TEMP/$file.orig" ]]; then mv "$RUNNER_TEMP/$file.orig" ~/.ssh/"$file" || status=1; fi
+          done
+          if [[ -f "$RUNNER_TEMP/site-hosting-test/run.py" ]]; then
+            python3 "$RUNNER_TEMP/site-hosting-test/run.py" down
+          fi
+          exit "$status"

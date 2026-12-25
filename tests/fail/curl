@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -eu
+case $TIMEOUT in
+  dns) echo '000 0.000000 0.000000' ;;
+  connect) echo '000 0.001000 0.000000' ;;
+  response) echo '000 0.001000 0.010000' ;;
+  retry)
+    if [[ -s "$DELAYS" ]]; then exec /usr/bin/curl "$@"; fi
+    exit 6 ;;
+  *) exit 99 ;;
+esac
+exit 28

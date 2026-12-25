@@ -1,0 +1,13 @@
+acme:
+  email: test@example.test
+  tls_mode: http-01
+dev1:
+  host: dev.example.test
+  url: http://127.0.0.1:880
+prod1:
+  host: prod.example.test
+  url: http://127.0.0.1:880
+apache:
+  url: http://127.0.0.1:880
+  default_domain: ""
+  domains: [example.test]
