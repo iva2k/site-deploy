@@ -1,0 +1,11 @@
+**
+!scripts/*.sh
+!.github/actions/**
+!examples/AGENTS.md
+!examples/starter/new-site.py
+!examples/starter/template/**
+!edge/deploy.py
+!edge/README.md
+!edge/docker-compose.yml
+!edge/dynamic/routes.yml
+!tests/**

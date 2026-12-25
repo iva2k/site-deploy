@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+ssh -O check deploy-target || exit 2
+exit 23
