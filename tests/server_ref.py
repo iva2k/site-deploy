@@ -1,11 +1,11 @@
 """Exercise the edge server's checkout logic against local fixture releases only."""
 
-import runpy
 import subprocess
 import tempfile
 from pathlib import Path
 
-step = runpy.run_path("edge/deploy.py")
+from site_hosting.edge_server import SERVER_SCRIPT_BODY
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     repo = root / "fixture"
@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
     git("clone", "-q", str(repo), str(target))
 
     def script(mode, ref, allow=0):
-        body = step["SERVER_SCRIPT_BODY"].replace("/usr/local/bin/site-hosting", str(root / "link"))
+        body = SERVER_SCRIPT_BODY.replace("/usr/local/bin/site-hosting", str(root / "link"))
         command = f"""
 DIR={target}
 REPO={repo}

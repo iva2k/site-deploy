@@ -1,20 +1,18 @@
 """Manage static sites and their edge."""
 
 import argparse
-from contextlib import redirect_stdout
 import json
 import os
-from .remote import remote
-import runpy
 import subprocess
-from . import operations
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
-from . import agents, apache, login
 
+from . import agents, apache, login, operations, version_label
 from .checks import check
+from .edge_deploy import main as deploy_edge
+from .remote import remote
 from .sites import DEFAULT, load
-from . import resource, version_label
 
 
 def main() -> int:
@@ -29,7 +27,7 @@ def run() -> int:
     args = sys.argv[1:]
     if args[:2] in (["edge", "deploy"], ["edge", "diff"]):
         sys.argv = ["site-hosting edge " + args[1], *args[2:]]
-        return runpy.run_path(str(resource("edge/deploy.py")))["main"](diff_only=args[1] == "diff")
+        return deploy_edge(diff_only=args[1] == "diff")
     parser = argparse.ArgumentParser(prog="site-hosting", description=__doc__)
     parser.add_argument("--version", action="version", version=version_label())
     commands = parser.add_subparsers(required=True, dest="command")
