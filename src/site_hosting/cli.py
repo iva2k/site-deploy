@@ -6,7 +6,7 @@ import subprocess
 from . import operations
 import sys
 from pathlib import Path
-from . import agents
+from . import agents, apache
 
 from .checks import check
 from .sites import DEFAULT, load
@@ -60,7 +60,20 @@ def run() -> int:
             if name == "add":
                 task.add_argument("--server-notes", type=Path)
                 task.add_argument("--public", action="store_true")
+    web = commands.add_parser("apache", help="Manage Apache server settings")
+    actions = web.add_subparsers(dest="action", required=True)
+    for name in ("install", "status", "test"):
+        action = actions.add_parser(name, help=name + " Apache settings")
+        action.add_argument("--port", type=int, default=880)
+        action.add_argument("--config", default=DEFAULT)
+        action.add_argument("--page", type=Path, help="custom parking page")
+        action.add_argument(
+            "--reinstall", action="store_true", help="replace changed files after showing the diff"
+        )
+        action.add_argument("--restart", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args(args)
+    if options.command == "apache":
+        return apache.manage(options)
     if options.command == "agents":
         return agents.update(options.root, options.server_notes, options.set, options.check)
     if options.command == "apply-conf" and options.shared:

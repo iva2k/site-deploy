@@ -25,5 +25,8 @@ tls:
 EOF
 
 apache2ctl start
+bin/site-hosting apache install --reinstall
+bin/site-hosting apache install
+bin/site-hosting apache status
 scripts/site-apply-conf.sh --shared --yes
 exec /usr/sbin/sshd -D -e

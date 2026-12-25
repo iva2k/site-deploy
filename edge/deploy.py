@@ -1525,7 +1525,7 @@ def apache_listen(config: dict) -> str:
 
 SERVER_SCRIPT_BODY = r"""
 PACKAGES="apache2 git rsync python3 python3-yaml ca-certificates"
-MODULES="rewrite remoteip deflate expires"
+MODULES="headers rewrite remoteip deflate expires"
 # LISTEN (127.0.0.1:<port>) comes from build_server_script, from the edge config.
 PORTS=/etc/apache2/ports.conf
 # A Listen on port 80 (with or without a protocol), which the edge (Traefik) takes.
@@ -1595,6 +1595,10 @@ inspect() {
       echo "warn: mod_ssl is enabled, so Apache may hold :443, which the edge needs: sudo a2dismod ssl, if no site uses it"
   fi
   inspect_repo
+  if [ -x "$DIR/bin/site-hosting" ]; then
+    "$DIR/bin/site-hosting" apache status --port "${LISTEN##*:}" >/dev/null ||
+      echo "plan: install missing Apache settings (review changed files with site-hosting apache status)"
+  fi
   if [ "$(readlink /usr/local/bin/site-hosting)" != "$DIR/bin/site-hosting" ]; then
     echo "plan: link /usr/local/bin/site-hosting to $DIR/bin/site-hosting"
   fi
@@ -1694,25 +1698,6 @@ apply() {
     echo "  enabled Apache module $m"
     restart=1
   done
-  if [ -z "$(listens_on_port)" ] || grep -qsE "$LISTEN80" "$PORTS"; then
-    backup=$PORTS.bak-$(date +%Y%m%d-%H%M%S)
-    cp -p -- "$PORTS" "$backup" || { echo "error: could not back up $PORTS"; return 1; }
-    sed -i -E "s/$LISTEN80/# &  # site-hosting: the edge (Traefik) takes :80/" "$PORTS"
-    if [ -z "$(listens_on_port)" ]; then
-      printf '\n# site-hosting: Apache answers the edge, on this host only\nListen %s\n' "$LISTEN" >> "$PORTS"
-    fi
-    echo "  ports.conf: Listen $LISTEN, none on :80 (was $backup)"
-    restart=1
-  fi
-  if [ "$restart" = 1 ]; then
-    if ! apache2ctl configtest; then
-      if [ -n "$backup" ]; then cp -p -- "$backup" "$PORTS" && echo "  ports.conf put back from $backup"; fi
-      echo "error: apache2ctl configtest failed, so Apache wasn't restarted"
-      return 1
-    fi
-    systemctl restart apache2 || { echo "error: systemctl restart apache2 failed: see systemctl status apache2"; return 1; }
-    echo "  apache2 restarted"
-  fi
   if [ ! -e "$DIR" ]; then
     git clone --quiet -- "$REPO" "$DIR" || { echo "error: git clone $REPO failed"; return 1; }
     echo "  cloned $REPO into $DIR"
@@ -1720,6 +1705,10 @@ apply() {
     g merge --ff-only --quiet "$TARGET" || { echo "error: git merge --ff-only in $DIR failed"; return 1; }
     echo "  updated $DIR"
   fi
+  extra=()
+  if [ "$restart" = 1 ]; then extra+=(--restart); fi
+  "$DIR/bin/site-hosting" apache install --port "${LISTEN##*:}" "${extra[@]}" ||
+    { echo "error: review sudo site-hosting apache install --reinstall"; return 1; }
   echo "  $DIR at $(g log -1 --format='%h %s')"
   if [ "$(readlink /usr/local/bin/site-hosting)" != "$DIR/bin/site-hosting" ]; then
     ln -sT "$DIR/bin/site-hosting" /usr/local/bin/site-hosting || return 1
