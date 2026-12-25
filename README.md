@@ -2,6 +2,18 @@
 
 Shared hosting for static sites that Apache serves from one server behind Traefik. Sites are published from GitHub Actions with rsync over SSH; Traefik terminates TLS and routes each domain to Apache. Each site repo keeps its own content and vhost conf. This repo holds the workflows they call, the server scripts they share, and the edge stack in front of them. Nothing server-specific lives here: the server's own edge config and secrets stay with whoever runs it.
 
+## Install
+
+Use Python 3.10 or newer. Before the first PyPI release, install a reviewed commit in a virtual environment
+with `pip install git+https://github.com/iva2k/site-hosting@<commit>`. Run `site-hosting --version` and `site-hosting --help`.
+The installed edge command looks for config.yaml, .env and servers.json under %APPDATA%/site-hosting
+on Windows or $XDG_CONFIG_HOME/site-hosting (default ~/.config/site-hosting) on Unix.
+A checkout keeps them under edge/. Try the renderer with
+`site-hosting edge deploy server --config tests/edge.yaml --render-only out`.
+
+On Debian and Ubuntu the server step installs python3-yaml and links /usr/local/bin/site-hosting
+to the root-owned checkout's bin/site-hosting. No pip, virtual environment or development tools are needed there.
+
 ## What's here
 
 | Path | What it is |

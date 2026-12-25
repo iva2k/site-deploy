@@ -85,13 +85,18 @@ from typing import Any
 from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
+if (HERE.parent / "src/site_hosting").is_dir():
+    sys.path.insert(0, str(HERE.parent / "src"))
+from site_hosting import config_dir  # noqa: E402
+
+LOCAL = config_dir()
 
 # The servers this checkout has deployed: a deploy by name that succeeds is
 # recorded here, with the options it ran with, and a bare deploy.py deploys
 # them all again. A record holds no secret: names, options and the paths of
 # the key, config and .env files, never their contents, and no password.
 # It names your servers and paths, so it's gitignored.
-SERVERS_FILE = HERE / "servers.json"
+SERVERS_FILE = LOCAL / "servers.json"
 DEFAULT_REMOTE_DIR = "~/site-edge"
 
 DESCRIPTION = (__doc__ or "Deploy the LAN edge Traefik stack.").splitlines()[0]
@@ -1519,7 +1524,7 @@ def apache_listen(config: dict) -> str:
     return f"127.0.0.1:{port or urlparse(APACHE_URL_DEFAULT).port}"
 
 SERVER_SCRIPT_BODY = r"""
-PACKAGES="apache2 git rsync python3 ca-certificates"
+PACKAGES="apache2 git rsync python3 python3-yaml ca-certificates"
 MODULES="rewrite remoteip deflate expires"
 # LISTEN (127.0.0.1:<port>) comes from build_server_script, from the edge config.
 PORTS=/etc/apache2/ports.conf
@@ -1590,6 +1595,9 @@ inspect() {
       echo "warn: mod_ssl is enabled, so Apache may hold :443, which the edge needs: sudo a2dismod ssl, if no site uses it"
   fi
   inspect_repo
+  if [ "$(readlink /usr/local/bin/site-hosting)" != "$DIR/bin/site-hosting" ]; then
+    echo "plan: link /usr/local/bin/site-hosting to $DIR/bin/site-hosting"
+  fi
 }
 
 inspect_repo() {
@@ -1713,6 +1721,9 @@ apply() {
     echo "  updated $DIR"
   fi
   echo "  $DIR at $(g log -1 --format='%h %s')"
+  if [ "$(readlink /usr/local/bin/site-hosting)" != "$DIR/bin/site-hosting" ]; then
+    ln -sT "$DIR/bin/site-hosting" /usr/local/bin/site-hosting || return 1
+  fi
   [ -x /usr/bin/rrsync ] ||
     echo "warn: /usr/bin/rrsync is missing, so every deploy key's gate refuses uploads: rsync 3.2.4 or newer ships it"
   return 0
@@ -2188,6 +2199,7 @@ def load_servers() -> list[dict]:
 
 
 def save_servers(servers: list[dict]) -> None:
+    LOCAL.mkdir(parents=True, exist_ok=True)
     """Write SERVERS_FILE, replacing it in one step."""
     tmp = SERVERS_FILE.with_name(SERVERS_FILE.name + ".tmp")
     tmp.write_text(json.dumps({"servers": servers}, indent=2) + "\n", encoding="utf-8")
@@ -2517,7 +2529,7 @@ def deploy_one(args: argparse.Namespace) -> int:
     config_path: Path | None = args.config
     if config_path is None:
         for name in ("config.yaml", "config.yml", "config.toml", "config.json"):
-            candidate = HERE / name
+            candidate = LOCAL / name
             if candidate.exists():
                 config_path = candidate
                 print(f"  Auto-detected config: {candidate} (override with --config or delete to disable)")
@@ -2822,7 +2834,7 @@ def _deploy(
         # ZoneEdit auth token, ...) from a local edge/.env if it
         # exists. Anything defined locally takes precedence over the
         # rendered ACME_EMAIL/TRAEFIK_DASHBOARD_AUTH defaults.
-        local_env_path = args.env_file or HERE / ".env"
+        local_env_path = args.env_file or LOCAL / ".env"
         env_text = render_env(acme_email, local_env_path=local_env_path)
         if local_env_path.exists():
             print(f"  Merging local {local_env_path.name} into pushed .env (gitignored, OK to hold secrets)")
@@ -2928,7 +2940,7 @@ def _deploy(
         # No interview = no rendered ACME_EMAIL header, so push the local
         # file verbatim. If there's no local .env we leave the remote
         # alone (current --reuse behavior).
-        reuse_local_env = args.env_file or HERE / ".env"
+        reuse_local_env = args.env_file or LOCAL / ".env"
         if reuse_local_env.exists():
             print(f"  --reuse: pushing local {reuse_local_env.name} verbatim to refresh remote secrets")
             files.append((".env", reuse_local_env.read_bytes()))

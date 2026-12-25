@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "iva2k-site-hosting"
+version = "1.0.0"
+description = "Deploy and operate static sites behind Traefik and Apache"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=5.4"]
+
+[project.scripts]
+site-hosting = "site_hosting.cli:main"
+
+[dependency-groups]
+dev = ["build", "hatchling>=1.27", "mypy", "poethepoet>=0.35", "ruff", "types-PyYAML"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/site_hosting"]
+
+# Allow-list files in edge. A checkout may also hold an operator's credentials.
+[tool.hatch.build.targets.wheel.force-include]
+"scripts" = "site_hosting/data/scripts"
+"examples" = "site_hosting/data/examples"
+"edge/deploy.py" = "site_hosting/data/edge/deploy.py"
+"edge/docker-compose.yml" = "site_hosting/data/edge/docker-compose.yml"
+"edge/dynamic/routes.yml" = "site_hosting/data/edge/dynamic/routes.yml"
+"edge/apache" = "site_hosting/data/edge/apache"
+"edge/README.md" = "site_hosting/data/edge/README.md"
+"edge/config.EXAMPLE.yaml" = "site_hosting/data/edge/config.EXAMPLE.yaml"
+"edge/.env.example" = "site_hosting/data/edge/.env.example"
+
+[tool.ruff]
+line-length = 115
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true
+
+[tool.poe.executor]
+type = "virtualenv"
+location = ".venv"
+
+[tool.poe.tasks]
+format = {cmd = "ruff format src tests", help = "Format Python sources"}
+format-check = {cmd = "ruff format --check src tests", help = "Check formatting without writing"}
+lint = {sequence = ["ruff", "scripts"], help = "Run Ruff, ShellCheck and actionlint"}
+ruff = {cmd = "ruff check src edge/deploy.py examples/starter/new-site.py tests", help = "Lint Python"}
+scripts = {cmd = "python tests/lint.py", help = "Lint shell scripts and workflows"}
+typecheck = {cmd = "mypy src", help = "Check Python types"}
+check = {sequence = ["format-check", "lint", "typecheck"], help = "Check formatting, lint and types"}
+test = {cmd = "python -m unittest discover -s tests -v", help = "Run offline unit tests"}
+test-server = {cmd = "python tests/run.py", help = "Run the throwaway server suite"}
+build = {cmd = "python -m build --no-isolation", help = "Build source archive and wheel"}
+local-ci = {sequence = ["check", "test", "build", "wheel", "release-test", "test-server"], help = "Run the pull request checks without editing sources"}
+wheel = {cmd = "python tests/wheel.py", help = "Install and exercise the wheel in a clean environment"}
+release-test = {cmd = "bash tests/release.sh", help = "Exercise release guards on a temporary Git remote"}

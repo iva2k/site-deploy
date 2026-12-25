@@ -93,6 +93,8 @@ def test():
 
 def down():
     if not (STATE / "project").exists():
+        # Interrupted before anything started. A leftover directory blocks the next up.
+        shutil.rmtree(STATE, ignore_errors=True)
         return
     project = (STATE / "project").read_text()
     compose("down", "--volumes", "--timeout", "2")
