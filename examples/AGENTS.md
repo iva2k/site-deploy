@@ -187,7 +187,7 @@ server has a parking vhost. So the vhost goes live before DNS points at the serv
   merge after Lint and Test pass. Only a separately approved manual CI release on `main` moves `v1`.
   See site-hosting's README "Versioning" for the rehearsal and rollback. Breaking changes get `v2`.
 - `/opt/site-hosting` on the server is root-owned and its scripts run as root. Update it only after the user has read
-  the diff: `sudo git -C /opt/site-hosting log -p HEAD..origin/main` after a fetch, then `merge --ff-only`.
+  the diff: `sudo git -C /opt/site-hosting diff HEAD v1.0.0` after a fetch, then `checkout --detach v1.0.0` (use the reviewed release).
 - Each site's deploy key lives only in that repo's `production` environment secret `SSH_KEY`. Never copy it anywhere
   else, and never handle it yourself: the user pastes it into GitHub or runs `site-hosting add` or `new-key` to transfer it directly.
 - **The edge** routes a domain and gets its certificate only when the server's edge config lists it. A deploy of the

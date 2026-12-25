@@ -36,12 +36,12 @@ The repo is public, so a plain clone works:
 sudo git clone https://github.com/iva2k/site-hosting.git /opt/site-hosting
 ```
 
-Keep the clone root-owned, because the scripts run as root. To update it, read what's coming before you merge it (or let `edge/deploy.py` show you):
+Keep the clone root-owned, because the scripts run as root. To update it, read the release diff before switching (or let `edge/deploy.py` show you):
 
 ```bash
 sudo git -C /opt/site-hosting fetch
-sudo git -C /opt/site-hosting log -p HEAD..origin/main
-sudo git -C /opt/site-hosting merge --ff-only origin/main
+sudo git -C /opt/site-hosting diff HEAD v1.0.0
+sudo git -C /opt/site-hosting checkout --detach v1.0.0
 ```
 
 ### 3. rsync and rrsync

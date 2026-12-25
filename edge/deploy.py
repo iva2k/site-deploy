@@ -87,7 +87,7 @@ from urllib.parse import urlparse
 HERE = Path(__file__).resolve().parent
 if (HERE.parent / "src/site_hosting").is_dir():
     sys.path.insert(0, str(HERE.parent / "src"))
-from site_hosting import config_dir, edge_diff  # noqa: E402
+from site_hosting import config_dir, edge_diff, package_version  # noqa: E402
 
 LOCAL = config_dir()
 
@@ -1607,7 +1607,7 @@ inspect() {
 inspect_repo() {
   local owner mode head branch remote merge url up
   if [ ! -e "$DIR" ]; then
-    echo "plan: clone $REPO into $DIR"
+    echo "plan: clone $REPO at $REF into $DIR"
     return
   fi
   if [ ! -d "$DIR/.git" ]; then
@@ -1627,22 +1627,24 @@ inspect_repo() {
     echo "error: git can't read $DIR"
     return
   fi
-  if ! branch=$(g symbolic-ref --quiet --short HEAD); then
-    echo "error: $DIR isn't on a branch (HEAD ${head:0:12}): update it by hand"
-    return
-  fi
-  if ! remote=$(g config "branch.$branch.remote") || ! merge=$(g config "branch.$branch.merge") ||
-     ! url=$(g remote get-url "$remote"); then
-    echo "error: $DIR's branch $branch tracks no remote branch: update it by hand"
+  if ! url=$(g remote get-url origin); then
+    echo "error: $DIR has no origin"
     return
   fi
   if [ -n "$(g status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     echo "error: $DIR has local changes (git -C $DIR status): commit or drop them, then run this again"
     return
   fi
-  up=$(git ls-remote -- "$url" "$merge" 2>/dev/null | cut -f1)
+  up=$(git ls-remote -- "$url" "refs/tags/$REF" "refs/heads/$REF" 2>/dev/null | cut -f1)
+  if [[ $REF =~ ^[0-9a-f]{40}$ ]]; then up=$REF; fi
+  if [[ $up == *$'\n'* ]]; then
+    echo "error: ambiguous server ref $REF"
+    return
+  fi
   if [ -z "$up" ]; then
-    echo "error: can't reach $url to look for updates"
+    echo "error: cannot resolve $REF at $url"
+  elif [ "$ALLOW_BACK" = 0 ] && [ "$up" != "$head" ] && g merge-base --is-ancestor "$up" HEAD 2>/dev/null; then
+    echo "warn: $DIR is ahead of $REF. Leaving it alone"
   elif [ "$up" = "$head" ]; then
     echo "ok: $DIR at ${head:0:12}, the same as $url"
   else
@@ -1651,28 +1653,17 @@ inspect_repo() {
   fi
 }
 
-# Fetch, check that $TARGET is a fast-forward, and print what it brings.
+# Show the exact tree change, including a requested downgrade.
 review() {
-  local branch remote
-  if ! branch=$(g symbolic-ref --quiet --short HEAD) || ! remote=$(g config "branch.$branch.remote"); then
-    echo "error: $DIR's branch tracks no remote branch"
+  g fetch --quiet origin "$TARGET" || return 1
+  if ! g merge-base --is-ancestor HEAD "$TARGET" && [ "$ALLOW_BACK" != 1 ]; then
+    echo "error: server is ahead or diverged. Review and select --server-ref explicitly"
     return 1
   fi
-  if ! g fetch --quiet "$remote"; then
-    echo "error: git fetch in $DIR failed"
-    return 1
-  fi
-  if ! g cat-file -e "$TARGET^{commit}" 2>/dev/null; then
-    echo "error: ${TARGET:0:12} is no longer on $remote: run this again"
-    return 1
-  fi
-  if ! g merge-base --is-ancestor HEAD "$TARGET"; then
-    echo "error: $DIR has commits that ${TARGET:0:12} doesn't: update it by hand"
-    return 1
-  fi
-  echo "set: count=$(g rev-list --count "HEAD..$TARGET")"
+  echo "set: count=$(g rev-list --count "HEAD...$TARGET")"
   echo "diff:"
-  g --no-pager log --reverse --stat -p "HEAD..$TARGET"
+  g --no-pager log --oneline --left-right "HEAD...$TARGET" &&
+    g --no-pager diff HEAD "$TARGET"
 }
 
 apply() {
@@ -1699,10 +1690,11 @@ apply() {
     restart=1
   done
   if [ ! -e "$DIR" ]; then
-    git clone --quiet -- "$REPO" "$DIR" || { echo "error: git clone $REPO failed"; return 1; }
+    git clone --no-checkout --quiet -- "$REPO" "$DIR" || return 1
+    g checkout --detach --quiet "$REF" || g checkout --detach --quiet "origin/$REF" || return 1
     echo "  cloned $REPO into $DIR"
   elif [ -n "$TARGET" ]; then
-    g merge --ff-only --quiet "$TARGET" || { echo "error: git merge --ff-only in $DIR failed"; return 1; }
+    g checkout --detach --quiet "$TARGET" || { echo "error: checkout in $DIR failed"; return 1; }
     echo "  updated $DIR"
   fi
   extra=()
@@ -1721,14 +1713,14 @@ apply() {
 
 
 def build_server_script(
-    mode: str, *, target: str = "", sudo_password: str | None = None, listen: str = ""
+    mode: str, *, target: str = "", sudo_password: str | None = None, listen: str = "", server_ref: str | None = None
 ) -> str:
     """The server step's bash script for ``mode``: inspect, review or apply.
 
     inspect runs as the login user. review and apply hand the same functions
     to ``sudo bash -c``, with the password on sudo's stdin when sudo asks for
     one, or run them directly when the login user is root. ``target`` is the
-    upstream commit the operator was shown: apply fast-forwards to it and no
+    release commit the operator was shown: apply checks it out and goes no
     further. ``listen`` is Apache's Listen (apache_listen of the edge config).
     """
     body = "\n".join(
@@ -1738,6 +1730,8 @@ def build_server_script(
             f"DIR={shlex.quote(SITE_HOSTING_DIR)}",
             f"REPO={shlex.quote(SITE_HOSTING_REPO)}",
             f"TARGET={shlex.quote(target)}",
+            f"REF={shlex.quote(server_ref or 'v'+package_version())}",
+            f"ALLOW_BACK={int(bool(server_ref))}",
             SERVER_SCRIPT_BODY,
             mode,
         ]
@@ -1837,7 +1831,7 @@ def server_step(
     """
     print(f"\n=== Server: packages, Apache's port, {SITE_HOSTING_DIR} ===")
     cmd = [*ssh_prefix, tools.ssh, *sshopts, args.ssh_target, "bash", "-s"]
-    rc, out = run_captured_ssh(cmd, build_server_script("inspect", listen=getattr(args, "apache_listen", "")), timeout=120)
+    rc, out = run_captured_ssh(cmd, build_server_script("inspect", server_ref=args.server_ref, listen=getattr(args, "apache_listen", "")), timeout=120)
     report = parse_server_report(out)
     if "uid" not in report.values:
         print(f"  Couldn't inspect the server (exit {rc}):", file=sys.stderr)
@@ -1862,7 +1856,7 @@ def server_step(
 
     upstream = report.values.get("upstream", "")
     if upstream:
-        rc, out = run_captured_ssh(cmd, build_server_script("review", target=upstream, sudo_password=sudo_password, listen=getattr(args, "apache_listen", "")))
+        rc, out = run_captured_ssh(cmd, build_server_script("review", target=upstream, sudo_password=sudo_password, server_ref=args.server_ref, listen=getattr(args, "apache_listen", "")))
         review = parse_server_report(out)
         if rc != 0 or review.diff is None:
             print(f"  Couldn't fetch the update into {SITE_HOSTING_DIR} (exit {rc}):", file=sys.stderr)
@@ -1888,7 +1882,7 @@ def server_step(
         print("  Server left as it is.")
         return 0, sudo_password
     print()
-    rc = run_streaming_ssh(cmd, build_server_script("apply", target=upstream, sudo_password=sudo_password, listen=getattr(args, "apache_listen", "")))
+    rc = run_streaming_ssh(cmd, build_server_script("apply", target=upstream, sudo_password=sudo_password, server_ref=args.server_ref, listen=getattr(args, "apache_listen", "")))
     if rc != 0:
         print(f"\n  The server step failed (exit {rc}): see the lines above.", file=sys.stderr)
         return 1, sudo_password
@@ -2465,9 +2459,12 @@ def main(diff_only: bool = False) -> int:
         help="Render docker-compose.yml and dynamic/routes.yml into DIR and stop: no SSH, "
         "nothing pushed. The .env is not written. Use it to diff a deploy against the server.",
     )
+    parser.add_argument("--server-ref",help="server release tag, branch or full commit (default: package release)")
     parser.add_argument("--sites", help="replace apache.domains from a site inventory (or -)")
     args = parser.parse_args()
     args.diff_only=diff_only
+    if args.server_ref and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]*",args.server_ref):
+        parser.error("invalid server ref")
     if diff_only and (args.list or args.forget or args.server_only or args.render_only):
         parser.error("diff takes only a server and rendering options")
     if args.sites:

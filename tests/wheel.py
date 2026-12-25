@@ -1,6 +1,7 @@
 """Smoke-test the artifact outside the checkout, including all tracked resources."""
 
 import os
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,11 @@ import zipfile
 
 root = Path.cwd()
 (wheel,) = (root / "dist").glob("*.whl")
+checksums = root / "dist/SHA256SUMS"
+if checksums.exists():
+    for line in checksums.read_text().splitlines():
+        digest, name = line.split()
+        assert hashlib.sha256((checksums.parent / name).read_bytes()).hexdigest() == digest
 with zipfile.ZipFile(wheel) as archive:
     paths = subprocess.check_output(
         ["git", "ls-files", "edge", "examples", "scripts", "apache", "sites.EXAMPLE.yaml"], text=True

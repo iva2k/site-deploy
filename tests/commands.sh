@@ -2,6 +2,7 @@
 # Only in the disposable server, after the deploy tests.
 set -euo pipefail
 export SSL_CERT_FILE=/credentials/ca.pem
+PYTHONPATH=src python3 tests/server_ref.py
 cli=bin/site-hosting
 conf=/var/www/example.test/example.test.conf
 installed=/etc/apache2/sites-available/example.test.conf

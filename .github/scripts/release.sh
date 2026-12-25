@@ -42,17 +42,23 @@ tag=refs/tags/v1
 refs=$(git ls-remote --refs origin refs/heads/main "$tag")
 grep -Fxq "$OLD_V1"$'\t'"$tag" <<< "$refs" || fail "v1 moved during the run. Review it before retrying."
 grep -Fxq "$GITHUB_SHA"$'\trefs/heads/main' <<< "$refs" || fail "main moved during the run. Test the new head."
-if ! git push --force-with-lease="$tag:$OLD_V1" origin "$GITHUB_SHA:$tag"; then
-  cat >&2 <<EOF
-::error::Git rejected the release push. Check permissions and the current refs.
-If the workflow token lacks permission, run these commands from a trusted checkout:
-git fetch --no-tags origin main &&
-test "\$(git ls-remote --exit-code --refs origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" &&
-git push --force-with-lease=$tag:$OLD_V1 origin $GITHUB_SHA:$tag &&
-test "\$(git ls-remote --exit-code --refs origin $tag | cut -f1)" = "$GITHUB_SHA"
-EOF
-  exit 1
+version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' pyproject.toml)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid package version"
+release="v$version"
+fixed=refs/tags/$release
+existing=$(git ls-remote --refs origin "$fixed")
+[[ -z $existing ]] || fail "$release already exists"
+wheel="iva2k_site_hosting-$version-py3-none-any.whl"
+source="iva2k_site_hosting-$version.tar.gz"
+(cd dist && sha256sum --check SHA256SUMS && [[ $(sha256sum "$wheel" "$source") == "$(cat SHA256SUMS)" ]]) ||
+  fail "Artifacts differ from the tested build"
+if ! git push --atomic --force-with-lease="$tag:$OLD_V1" --force-with-lease="$fixed:" origin \
+    "$GITHUB_SHA:$tag" "$GITHUB_SHA:$fixed"; then
+  fail "Git rejected the release push. Review the current refs and rerun CI. Never force the release tag."
 fi
 actual=$(git ls-remote --exit-code --refs origin "$tag")
 [[ $actual == "$GITHUB_SHA"$'\t'"$tag" ]] || fail "Remote v1 does not point to the tested commit."
+actual=$(git ls-remote --exit-code --refs origin "$fixed")
+[[ $actual == "$GITHUB_SHA"$'\t'"$fixed" ]] || fail "Remote $release does not point to the tested commit."
 echo "- Verified remote v1: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+gh release create "$release" --verify-tag --generate-notes "dist/$wheel" "dist/$source" dist/SHA256SUMS

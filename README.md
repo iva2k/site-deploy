@@ -171,6 +171,13 @@ For separate steps, run `python tests/run.py up`, `python tests/run.py test` and
 
 ## Versioning
 
+Bump `version` in pyproject.toml before each release. CI builds the wheel from the source archive,
+tests that wheel and attaches both files and SHA256SUMS to a GitHub release. The fixed tag
+`vX.Y.Z` and the workflow tag `v1` are pushed atomically. A repeated version fails.
+The server step targets the workstation package version and leaves a newer checkout alone.
+`--server-ref` explicitly selects a branch, release or commit, including a rollback. Review
+the diff before approving. Rolling back v1 alone leaves fixed releases unchanged.
+
 Site repos call `@v1`. Moving that tag changes the workflows for every caller on its next run.
 Breaking changes, such as removing an input, get `v2`. Each site switches when its caller is updated.
 
@@ -189,8 +196,7 @@ Breaking changes, such as removing an input, get `v2`. Each site switches when i
 
 Lint records the remote tag object ID before testing. Release checks the branch head and pushes
 the tested commit with a lease on that object ID. A stale run, rejected push or failed remote
-verification fails Release. If the token lacks permission, the log gives the equivalent guarded
-commands. Review the current refs before retrying. Never replace the lease with an unconditional force push.
+verification fails Release. If permission is missing, correct the workflow permissions before retrying. Review the current refs before retrying. Never replace the lease with an unconditional force push.
 The summary lists the previous commit, tested commit, rehearsal SHA when checked and verified tag target.
 
 ### Roll back v1
