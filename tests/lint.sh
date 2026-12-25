@@ -6,7 +6,9 @@ trap 'rm -rf "$tmp"' EXIT
 # Temporary exception until actionlint understands self-references (issue 711).
 lint() {
   # Git Bash translates /repo to a Windows path unless conversion is disabled.
-  MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/repo:ro" -w /repo rhysd/actionlint:1.7.12 \
+  # Run as the caller so actionlint can traverse the private mktemp directory.
+  MSYS_NO_PATHCONV=1 docker run --rm --user "$(id -u):$(id -g)" \
+    -v "$(pwd -W 2>/dev/null || pwd):/repo:ro" -w /repo rhysd/actionlint:1.7.12 \
     -ignore 'specifying action "\$/' "$@"
 }
 
