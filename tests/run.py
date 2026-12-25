@@ -90,6 +90,7 @@ def test():
         server("test", "!", "-e", "/var/www/example.test-other")
         stall.result()
         server("bash", "tests/shared.sh")
+        server("bash", "tests/commands.sh")
 
 
 def down():

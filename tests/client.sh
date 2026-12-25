@@ -10,7 +10,7 @@ SSH_KEY=$(cat /credentials/key)
 SSH_KNOWN_HOSTS=$(cat /credentials/known_hosts)
 export SSH_KEY SSH_KNOWN_HOSTS
 export GITHUB_OUTPUT=/tmp/outputs GITHUB_STEP_SUMMARY=/tmp/summary
-export EXTRA_EXCLUDE=excluded STAMP_FILE=stamp.json
+export EXTRA_EXCLUDE=excluded STAMP_FILE=DEPLOY.json
 export GITHUB_SERVER_URL=https://example.test GITHUB_REPOSITORY=test/site GITHUB_RUN_ID=1 GITHUB_REF_NAME=main
 export PATH=/repo/tests/bin:$PATH DELAYS=/tmp/delays
 
@@ -68,7 +68,7 @@ grep -Fxq "path=$DEPLOY_PATH" "$GITHUB_OUTPUT"
 bash "$deploy/configure.sh"
 expect 0 bash "$deploy/deploy.sh"
 closed
-jq -e --arg sha "$GITHUB_SHA" '.sha == $sha' stamp.json
+jq -e --arg sha "$GITHUB_SHA" '.sha == $sha' DEPLOY.json
 if [[ $1 == first ]]; then
   grep -Fq '::warning title=Vhost conf not applied::' /tmp/log
   grep -Fq 'sudo site-apply-conf.sh example.test' "$GITHUB_STEP_SUMMARY"
