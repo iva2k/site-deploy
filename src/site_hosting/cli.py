@@ -3,6 +3,8 @@
 import argparse
 import runpy
 import sys
+from pathlib import Path
+from . import agents
 
 from .checks import check
 from .sites import DEFAULT, load
@@ -34,7 +36,14 @@ def run() -> int:
     health.add_argument("domains", nargs="*")
     health.add_argument("--only", help="comma-separated cert,names,headers,vhost,deploy")
     health.add_argument("--json", action="store_true")
+    notes = commands.add_parser("agents", help="Refresh AGENTS.md with operator notes")
+    notes.add_argument("root", type=Path)
+    notes.add_argument("--server-notes", required=True, type=Path)
+    notes.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
+    notes.add_argument("--check", action="store_true")
     options = parser.parse_args(args)
+    if options.command == "agents":
+        return agents.update(options.root, options.server_notes, options.set, options.check)
     inventory = load(options.config)
     if options.command == "check":
         return check(inventory, options.domains, options.only, options.json)
