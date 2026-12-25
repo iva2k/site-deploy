@@ -189,13 +189,16 @@ server has a parking vhost. So the vhost goes live before DNS points at the serv
 - `/opt/site-hosting` on the server is root-owned and its scripts run as root. Update it only after the user has read
   the diff: `sudo git -C /opt/site-hosting log -p HEAD..origin/main` after a fetch, then `merge --ff-only`.
 - Each site's deploy key lives only in that repo's `production` environment secret `SSH_KEY`. Never copy it anywhere
-  else, and never handle it yourself: the user pastes it into GitHub.
+  else, and never handle it yourself: the user pastes it into GitHub or runs `site-hosting add` or `new-key` to transfer it directly.
 - **The edge** routes a domain and gets its certificate only when the server's edge config lists it. A deploy of the
   edge rewrites the server's `routes.yml`, so a domain missing from that config loses its route: render first
   (`edge/deploy.py --render-only`), diff against the server, and deploy only after the user has read the diff.
   Extra routes for one site (an ops console, say) are separate files next to `routes.yml`; a deploy leaves them alone.
 
 ## Adding a site
+
+On a prepared server the operator can use `site-hosting plan` and `site-hosting add` with a site inventory.
+Set up DNS, routing and certificates first for this path. The steps below cover a manual launch.
 
 In this order; each step's details are in the repo that owns it.
 

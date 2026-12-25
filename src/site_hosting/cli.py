@@ -2,6 +2,8 @@
 
 import argparse
 import runpy
+import subprocess
+from . import operations
 import sys
 from pathlib import Path
 from . import agents
@@ -14,7 +16,7 @@ from . import resource, version_label
 def main() -> int:
     try:
         return run()
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError, EOFError) as error:
         print(error, file=sys.stderr)
         return 2
 
@@ -41,10 +43,33 @@ def run() -> int:
     notes.add_argument("--server-notes", required=True, type=Path)
     notes.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     notes.add_argument("--check", action="store_true")
+    for name, help_text in (
+        ("plan", "Check launch prerequisites"),
+        ("add", "Launch a site"),
+        ("new-key", "Rotate the deploy key"),
+        ("apply-conf", "Review and install changed vhosts"),
+    ):
+        task = commands.add_parser(name, help=help_text)
+        task.add_argument("--config", default=DEFAULT, help="inventory file or -")
+        if name == "apply-conf":
+            task.add_argument("domains", nargs="*")
+            task.add_argument("--shared", action="store_true")
+        else:
+            task.add_argument("domain", nargs=None if name == "new-key" else "?")
+            task.set_defaults(server_notes=None, public=False)
+            if name == "add":
+                task.add_argument("--server-notes", type=Path)
+                task.add_argument("--public", action="store_true")
     options = parser.parse_args(args)
     if options.command == "agents":
         return agents.update(options.root, options.server_notes, options.set, options.check)
+    if options.command == "apply-conf" and options.shared:
+        return operations.apply(None, options.domains, True)
     inventory = load(options.config)
+    if options.command == "apply-conf":
+        return operations.apply(inventory, options.domains)
+    if options.command in ("plan", "add", "new-key"):
+        return operations.execute(inventory, options)
     if options.command == "check":
         return check(inventory, options.domains, options.only, options.json)
     print("Server", inventory.server)

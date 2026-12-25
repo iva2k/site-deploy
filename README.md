@@ -26,6 +26,11 @@ Apache domains from the inventory. Without a list the edge still reads `apache.d
 Run `site-hosting check [domain ...]` for all five checks or select areas with
 `--only cert,names,headers`. See [Check a site](docs/server-setup.md#check-a-site).
 
+The server operator can run `site-hosting plan`, `add`, `apply-conf` and `new-key`.
+See [Add a site](docs/server-setup.md#add-a-site) for login, permissions and manual setup.
+Use `site-hosting agents web --server-notes notes.md --set HOST=example.com` to refresh
+the shared instructions and expand `{{HOST}}` in local notes. Add `--check` for a read-only comparison.
+
 ## What's here
 
 | Path | What it is |

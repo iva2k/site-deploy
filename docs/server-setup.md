@@ -59,6 +59,19 @@ Requests on the server use its own DNS and routes. The outside view comes from c
 
 ## Add a site
 
+Run `site-hosting plan example.com`, then `site-hosting add example.com` as the operator on the server.
+Omit the domain to select a pending site. Bring up DNS and edge certificates first, using the parking vhost.
+Install a recent GitHub CLI from GitHub's apt repository (check `gh variable --help`), configure a GitHub
+SSH push key, git user.name and user.email, and use a login session with XDG_RUNTIME_DIR on tmpfs.
+Use an account with repository creation, workflow and environment administration rights. Sign out of gh
+first and unset token variables. The command uses browser device login and deletes the temporary login
+and deploy key directories on exit. Review the file list before publishing and read the Apache diff.
+Repositories default to private. Use --public only without --server-notes. Existing site files stay in place.
+For an interrupted launch repeat the command with the same options. Use `site-hosting apply-conf`
+to review changed vhosts. A site with conf_command prints its own installer for you to run.
+
+### Manual setup
+
 The examples below use `example.com`. Replace it with the site name everywhere.
 
 ### 1. Create the deploy user and directory
@@ -150,6 +163,11 @@ This makes the user `deploy-example-com-app`, the directory `/var/www/example.co
 Edit the conf in the site repo and push. The deploy run warns **Vhost conf not applied**. Then repeat step 5. Content and `.htaccess` changes don't need this step.
 
 ## Rotate a deploy key
+
+Run `site-hosting new-key example.com` with the same login prerequisites as add. It authorizes the
+new public key alongside the old one and removes the others only after a successful deploy of main.
+After an interruption run new-key again to complete rotation. For manual rotation with an external
+ed25519 key, use site-setup.sh --public-key FILE, then --only-key FILE after proving the new key.
 
 ```bash
 sudo /opt/site-hosting/scripts/site-setup.sh example.com --ssh-host <host> --new-key
