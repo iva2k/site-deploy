@@ -46,6 +46,17 @@ sudo apt install rsync python3
 ls -l /usr/bin/rrsync
 ```
 
+## Check a site
+
+`site-hosting check example.com` checks the site and its aliases. Omit the name to check them all.
+TLS checks use the system trust store and flag certificates with less than 14 days left.
+Names must give 200 or redirect directly with 301 to the canonical HTTPS URL.
+Header checks report custom CSP settings. The vhost and deploy checks need `sudo -v` or root
+to compare the enabled conf, DEPLOY.json and the served page with deployed files.
+Use `--only cert,names,headers` for a workstation or `--json` for an array of results.
+Exit 0 means healthy, 1 a difference, 2 an incomplete check (including a skipped privileged area).
+Requests on the server use its own DNS and routes. The outside view comes from check-site.yml.
+
 ## Add a site
 
 The examples below use `example.com`. Replace it with the site name everywhere.

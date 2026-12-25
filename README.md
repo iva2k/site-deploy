@@ -23,6 +23,9 @@ Use `alias_of` for redirects and `www: false` for a single hostname.
 For the edge, keep `--config` for the edge settings and add `--sites FILE` to supply
 Apache domains from the inventory. Without a list the edge still reads `apache.domains`.
 
+Run `site-hosting check [domain ...]` for all five checks or select areas with
+`--only cert,names,headers`. See [Check a site](docs/server-setup.md#check-a-site).
+
 ## What's here
 
 | Path | What it is |
