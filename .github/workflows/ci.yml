@@ -34,10 +34,7 @@ jobs:
           curl --version
       - name: Start the throwaway server
         id: stack
-        run: |
-          # Temporary negative test for this PR, limited to the disposable test image.
-          sed -i 's/Live check failed after/Changed diagnostic after/' .github/actions/check-site/check.sh
-          python3 tests/run.py up
+        run: python3 tests/run.py up
       - name: Exercise the scripts against the server
         run: |
           chmod +x tests/bin/sleep
