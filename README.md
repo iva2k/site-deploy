@@ -108,7 +108,7 @@ jobs:
       ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 ```
 
-The check needs no secrets or SSH. It checks out only `file` at the deploy's commit and compares the response body byte for byte, without following redirects. It tries up to five times, waiting ten seconds between attempts. Open the job summary for the URL, commit and each attempt's result. The final error identifies a DNS, connection or certificate failure, an unexpected redirect or HTTP status, or content that differs from the commit.
+The check needs no secrets or SSH. It checks out only `file` at the deploy's commit and compares the response body byte for byte, without following redirects. It tries up to five times, waiting ten seconds between attempts. Open the job summary for the URL, commit and each attempt's result. The final error identifies a DNS, connection or certificate failure, a response that didn't arrive in time, an unexpected redirect or HTTP status, or content that differs from the commit.
 
 A newer check cancels a running one. To check again without uploading, use **Actions → Check live site → Run workflow**. A manual run compares against the selected ref, which may have moved since the last successful deploy.
 

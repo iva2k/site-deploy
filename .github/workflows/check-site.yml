@@ -73,8 +73,9 @@ jobs:
           body=$(mktemp)
           trap 'rm -f "$body"' EXIT
           for attempt in {1..5}; do
-            if status=$(curl -q --silent --globoff --proto '=https' --connect-timeout 5 --max-time 20 \
-                --output "$body" --write-out '%{http_code}' -- "$URL"); then
+            if response=$(curl -q --silent --globoff --proto '=https' --connect-timeout 5 --max-time 20 \
+                --output "$body" --write-out '%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect}' -- "$URL"); then
+              status=${response%% *}
               case "$status" in
                 200)
                   if cmp -s -- "$FILE" "$body"; then
@@ -91,7 +92,14 @@ jobs:
                 5|6) result="DNS lookup failed" ;;
                 51|58|60|77|83|90|91) result="TLS certificate check failed" ;;
                 35) result="TLS connection failed during the handshake" ;;
-                28) result="Connection timed out" ;;
+                28)
+                  # A phase that curl never finished has the time 0.
+                  read -r _ dns tcp tls <<< "$response"
+                  if [[ ! "$dns" =~ [1-9] ]]; then result="DNS lookup timed out"
+                  elif [[ ! "$tcp" =~ [1-9] ]]; then result="Connection timed out"
+                  elif [[ ! "$tls" =~ [1-9] ]]; then result="TLS handshake timed out"
+                  else result="Connected, but the full response didn't arrive within 20 seconds"
+                  fi ;;
                 *) result="Connection failed (curl $code)" ;;
               esac
             fi
