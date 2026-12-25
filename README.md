@@ -14,6 +14,15 @@ A checkout keeps them under edge/. Try the renderer with
 On Debian and Ubuntu the server step installs python3-yaml and links /usr/local/bin/site-hosting
 to the root-owned checkout's bin/site-hosting. No pip, virtual environment or development tools are needed there.
 
+## Site inventory
+
+Copy [sites.EXAMPLE.yaml](sites.EXAMPLE.yaml) to /etc/site-hosting/sites.yaml, or pass
+`--config FILE` (use `-` for stdin) to `site-hosting sites`. Keep secrets out of this list.
+`server.host` is the SSH host GitHub reaches. `ssh` selects a workstation alias.
+Use `alias_of` for redirects and `www: false` for a single hostname.
+For the edge, keep `--config` for the edge settings and add `--sites FILE` to supply
+Apache domains from the inventory. Without a list the edge still reads `apache.domains`.
+
 ## What's here
 
 | Path | What it is |

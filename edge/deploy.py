@@ -2475,7 +2475,13 @@ def main() -> int:
         help="Render docker-compose.yml and dynamic/routes.yml into DIR and stop: no SSH, "
         "nothing pushed. The .env is not written. Use it to diff a deploy against the server.",
     )
+    parser.add_argument("--sites", help="replace apache.domains from a site inventory (or -)")
     args = parser.parse_args()
+    if args.sites:
+        from site_hosting.sites import load
+        args.inventory=load(args.sites)
+        args.ssh_target=args.ssh_target or args.inventory.server["ssh"]
+        args.remote_dir=args.remote_dir or args.inventory.server["edge_dir"]
     if args.env_file is not None and not args.env_file.exists():
         parser.error(f"--env-file {args.env_file} does not exist")
     if args.server_only and (args.no_server or args.render_only is not None):
@@ -2508,7 +2514,7 @@ def main() -> int:
     if args.remote_dir is None:
         args.remote_dir = DEFAULT_REMOTE_DIR
     rc = deploy_one(args)
-    if rc == 0 and args.render_only is None and not args.server_only:
+    if rc == 0 and args.render_only is None and not args.server_only and not args.sites:
         record_server(args)
     return rc
 
@@ -2542,6 +2548,8 @@ def deploy_one(args: argparse.Namespace) -> int:
     # Recorded with the server, so a bare deploy.py uses the same config.
     args.config = config_path
     # The server step's Apache Listen: the port the edge config sends Apache.
+    if getattr(args,"inventory",None):
+        config.setdefault("apache",{})["domains"]=[d.edge() for d in args.inventory.domains.values()]
     args.apache_listen = apache_listen(config)
 
     if args.render_only is not None:
