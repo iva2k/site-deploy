@@ -183,8 +183,9 @@ server has a parking vhost. So the vhost goes live before DNS points at the serv
 - Server setup, adding a site, key rotation and troubleshooting: `docs/server-setup.md`. A new site comes from
   `examples/starter/` (`new-site.py`), which copies this file. The edge (Traefik, its certificates and `deploy.py`)
   is documented in `edge/README.md`, including certificate trouble.
-- Site repos call the workflow at tag `v1`. To change it, test from a branch on one site first, then move the tag; a
-  change that breaks callers gets `v2`. Details are in its README.
+- Site repos call the workflows at `v1`. Make changes in site-hosting on a branch, open a pull request and
+  merge after Lint and Test pass. Only a separately approved manual CI release on `main` moves `v1`.
+  See site-hosting's README "Versioning" for the rehearsal and rollback. Breaking changes get `v2`.
 - `/opt/site-hosting` on the server is root-owned and its scripts run as root. Update it only after the user has read
   the diff: `sudo git -C /opt/site-hosting log -p HEAD..origin/main` after a fetch, then `merge --ff-only`.
 - Each site's deploy key lives only in that repo's `production` environment secret `SSH_KEY`. Never copy it anywhere
