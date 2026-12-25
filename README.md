@@ -37,6 +37,11 @@ interactive review. With `--json` or redirected input the command uses batch mod
 when it would need a prompt. For example, run
 `site-hosting check --server example --config sites.yaml --only cert,names,headers --json`.
 
+To configure SSH, run `site-hosting server init example --host example.com --user operator`.
+Review the proposed Host block. Compare SSH's fingerprint against the server console before accepting.
+Use `site-hosting server status example` for a read-only batch login test. Unlock passphrase-protected
+keys in your SSH agent before using batch commands.
+
 ## What's here
 
 | Path | What it is |

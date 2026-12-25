@@ -10,7 +10,7 @@ import subprocess
 from . import operations
 import sys
 from pathlib import Path
-from . import agents, apache
+from . import agents, apache, login
 
 from .checks import check
 from .sites import DEFAULT, load
@@ -80,7 +80,18 @@ def run() -> int:
             "--reinstall", action="store_true", help="replace changed files after showing the diff"
         )
         action.add_argument("--restart", action="store_true", help=argparse.SUPPRESS)
+    machine = commands.add_parser("server", help="Manage SSH access")
+    access = machine.add_subparsers(dest="action", required=True)
+    for name in ("init", "status"):
+        task = access.add_parser(name, help="Set up SSH login" if name == "init" else "Test SSH login")
+        task.add_argument("name", help="SSH host alias")
+        task.add_argument("--host", required=name == "init")
+        task.add_argument("--port", type=int)
+        task.add_argument("--user")
+        task.add_argument("-i", "--identity")
     options = parser.parse_args(args)
+    if options.command == "server":
+        return login.manage(options)
     if options.command == "apache":
         return apache.manage(options)
     if options.command == "agents":
