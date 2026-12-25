@@ -29,6 +29,8 @@ user=""
 ssh_host=""
 ssh_port=22
 new_key=0
+key_file=""
+only=0
 no_gate=0
 no_vhost=0
 gate=$script_dir/site-deploy-gate.sh
@@ -49,6 +51,8 @@ Options:
   --user NAME        deploy user (default: deploy-<site>, dots as dashes)
   --root DIR         parent directory of sites (default: $root_dir)
   --new-key          replace the user's authorized keys with a new key
+  --public-key FILE  add one ed25519 public key (- for stdin)
+  --only-key FILE    keep only this already authorized ed25519 key
   --no-gate          leave the key without site-deploy-gate.sh, which limits
                      it to uploading into the site directory: a new key gets
                      'restrict' alone, an existing one is left as it is
@@ -70,6 +74,11 @@ while [ $# -gt 0 ]; do
     --user)     need "$@"; user=$2; shift 2 ;;
     --root)     need "$@"; root_dir=$2; shift 2 ;;
     --new-key)  new_key=1; shift ;;
+    --public-key|--only-key)
+      need "$@"
+      [ -z "$key_file" ] || die "give only one key option"
+      if [ "$1" = --only-key ]; then only=1; fi
+      key_file=$2; shift 2 ;;
     --no-gate)  no_gate=1; shift ;;
     --no-vhost) no_vhost=1; shift ;;
     -h|--help)  usage; exit 0 ;;
@@ -109,6 +118,31 @@ else
   [[ $site_dir =~ ^(/[A-Za-z0-9._-]+)+$ && /$site_dir/ != */./* && /$site_dir/ != */../* ]] ||
     die "the gate can't confine a key to '$site_dir': give --root as a plain path, with letters, digits and . _ -, and no //, . or .. (or use --no-gate)"
   key_opts="restrict,command=\"$gate $site_dir\""
+fi
+# Validate before changing anything, including creating a user.
+if [ -n "$key_file" ]; then
+  [ "$new_key$no_gate" = 00 ] || die "external keys require the gate and exclude --new-key"
+  if [ "$key_file" = - ]; then key_file=/dev/stdin; fi
+  mapfile -t lines < "$key_file"
+  [ "${#lines[@]}" = 1 ] || die "expected one public key"
+  read -r kind blob _ <<< "${lines[0]}"
+  if [[ $kind != ssh-ed25519 || ! $blob =~ ^[A-Za-z0-9+/]{68}$ ]] ||
+     ! ssh-keygen -lf - <<< "$kind $blob" >/dev/null; then
+    die "expected an ed25519 public key"
+  fi
+  entry="$key_opts $kind $blob"
+  keys=""
+  if id "$user" >/dev/null 2>&1; then
+    auth=$(getent passwd "$user" | cut -d: -f6)/.ssh/authorized_keys
+    if [ -e "$auth" ]; then
+      keys=$(runuser -u "$user" -- cat -- "$auth") || die "cannot read authorized keys"
+    fi
+  fi
+  found=0
+  while IFS= read -r line; do
+    if [[ $line == "$entry" || $line == "$entry "* ]]; then found=1; fi
+  done <<< "$keys"
+  [ "$only" = 0 ] || [ "$found" = 1 ] || die "key is not authorized with this gate"
 fi
 # Commands below run as the deploy user, who may not be able to read the
 # directory sudo started in (find fails when it can't return to it).
@@ -174,7 +208,14 @@ write_keys() {
     sh "$ssh_dir"
 }
 
-if [ "$new_key" = 1 ] || [ ! -s "$ssh_dir/authorized_keys" ]; then
+if [ -n "$key_file" ]; then
+  if [ "$only" = 1 ]; then
+    if [ "$keys" != "$entry" ]; then printf '%s\n' "$entry" | write_keys; fi
+  elif [ "$found" = 0 ]; then
+    printf '%s%s\n' "${keys:+$keys$'\n'}" "$entry" | write_keys
+  fi
+  echo "public key authorized"
+elif [ "$new_key" = 1 ] || [ ! -s "$ssh_dir/authorized_keys" ]; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   ssh-keygen -q -t ed25519 -N '' -C "github-actions deploy $site" -f "$tmp/key"
