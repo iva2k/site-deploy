@@ -31,6 +31,12 @@ See [Add a site](docs/server-setup.md#add-a-site) for login, permissions and man
 Use `site-hosting agents web --server-notes notes.md --set HOST=example.com` to refresh
 the shared instructions and expand `{{HOST}}` in local notes. Add `--check` for a read-only comparison.
 
+Pass `--server SSH-NAME` to `check`, `add`, `new-key` or `apply-conf` to run the server checkout.
+The local inventory travels in the SSH command. Notes paths are on the server. A terminal allows
+interactive review. With `--json` or redirected input the command uses batch mode and exits 2
+when it would need a prompt. For example, run
+`site-hosting check --server example --config sites.yaml --only cert,names,headers --json`.
+
 ## What's here
 
 | Path | What it is |

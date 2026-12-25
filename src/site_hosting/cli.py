@@ -1,6 +1,10 @@
 """Manage static sites and their edge."""
 
 import argparse
+from contextlib import redirect_stdout
+import json
+import os
+from .remote import remote
 import runpy
 import subprocess
 from . import operations
@@ -37,6 +41,7 @@ def run() -> int:
     health.add_argument("--config", default=DEFAULT, help="inventory file or -")
     health.add_argument("domains", nargs="*")
     health.add_argument("--only", help="comma-separated cert,names,headers,vhost,deploy")
+    health.add_argument("--server", help="run on this SSH host")
     health.add_argument("--json", action="store_true")
     notes = commands.add_parser("agents", help="Refresh AGENTS.md with operator notes")
     notes.add_argument("root", type=Path)
@@ -50,6 +55,8 @@ def run() -> int:
         ("apply-conf", "Review and install changed vhosts"),
     ):
         task = commands.add_parser(name, help=help_text)
+        task.add_argument("--server", help="run on this SSH host")
+        task.add_argument("--json", action="store_true", help="non-interactive JSON result")
         task.add_argument("--config", default=DEFAULT, help="inventory file or -")
         if name == "apply-conf":
             task.add_argument("domains", nargs="*")
@@ -76,6 +83,22 @@ def run() -> int:
         return apache.manage(options)
     if options.command == "agents":
         return agents.update(options.root, options.server_notes, options.set, options.check)
+    if getattr(options, "server", None):
+        return remote(options, load(options.config))
+    if getattr(options, "json", False) and options.command != "check":
+        os.environ["SITE_HOSTING_BATCH"] = "1"
+        with redirect_stdout(sys.stderr):
+            try:
+                code = local(options)
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                print(error)
+                code = 2
+        print(json.dumps({"command": options.command, "code": code}))
+        return code
+    return local(options)
+
+
+def local(options):
     if options.command == "apply-conf" and options.shared:
         return operations.apply(None, options.domains, True)
     inventory = load(options.config)

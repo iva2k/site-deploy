@@ -91,6 +91,7 @@ def test():
         stall.result()
         server("bash", "tests/shared.sh")
         server("bash", "tests/commands.sh")
+        client("remote")
 
 
 def down():

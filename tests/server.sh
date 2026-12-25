@@ -29,4 +29,11 @@ bin/site-hosting apache install --reinstall
 bin/site-hosting apache install
 bin/site-hosting apache status
 scripts/site-apply-conf.sh --shared --yes
+# A disposable SSH account for the workstation path, separate from deploy keys.
+useradd -m -s /bin/bash testoperator
+ssh-keygen -q -t ed25519 -N '' -f /credentials/testoperator
+install -d -o testoperator -m 700 /home/testoperator/.ssh
+install -o testoperator -m 600 /credentials/testoperator.pub /home/testoperator/.ssh/authorized_keys
+cp /credentials/ca.pem /usr/local/share/ca-certificates/edge.crt
+update-ca-certificates >/dev/null
 exec /usr/sbin/sshd -D -e

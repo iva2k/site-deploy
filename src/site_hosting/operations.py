@@ -361,6 +361,8 @@ def execute(inventory, options):
         return 0
     if options.server_notes and options.public:
         raise ValueError("server notes require a private repository")
+    if options.command != "plan":
+        terminal()
     if options.command != "new-key":
         plan(inventory, d)
     if options.command == "plan":
