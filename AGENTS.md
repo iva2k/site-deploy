@@ -3,6 +3,26 @@
 Shared hosting for static sites: the reusable deploy workflow, the server scripts (`scripts/`), the edge (`edge/`,
 Traefik and its deploy) and the templates site repos copy (`examples/`). The README says how the pieces fit.
 
+## Branches and pull requests
+
+GitHub refuses a direct push to `main`: a change needs a pull request whose Lint and Test checks are green and whose
+branch is up to date with `main` ([the ruleset](.github/rulesets/main.json)). No approval is needed; the user merges.
+
+1. **Before the first edit,** look at the branch: `git status -sb`. On `main`, run `git pull --ff-only` and then
+   `git switch -c sprint<N>`: one branch per sprint. A fix outside a sprint gets a short branch of its own, such as
+   `fix-<topic>`. If `main` has commits that GitHub lacks, tell the user first.
+2. **Commit on the branch,** one commit per task, with its backlog changes in the same commit.
+3. **Open the pull request** early: `git push -u origin HEAD`, then `gh pr create --fill`. Each later push runs the
+   checks again; follow them with `gh pr checks --watch`.
+4. **When `main` has moved on,** merge it into the branch: `git fetch`, then `git merge origin/main`. Don't rebase or
+   force-push a branch that has been pushed.
+5. **Merge** with `gh pr merge --merge --delete-branch`: a merge commit keeps each task's commit and its id. A squash or
+   a rebase would replace them. A long sprint can merge in parts, when every finished task leaves `main` working; go on
+   with a new branch from `main`.
+6. **Afterwards,** `git switch main` and `git pull --ff-only`.
+
+A merge releases nothing: `v1` and the package on PyPI move only with a manual release (README, "Versioning").
+
 ## Rules
 
 - **This repo is public, and names only public repos.** Code, docs, comments, examples and commit messages name no
@@ -14,12 +34,12 @@ Traefik and its deploy) and the templates site repos copy (`examples/`). The REA
   repo's workflow inputs and secrets, or the edge's `--config` and `--env-file`.
 - **`examples/AGENTS.md` is shared:** site repos keep everything above its "This server" marker unchanged and write
   their own part below it. Edit the shared part here, and keep it server-agnostic.
-- **Callers pin `@v1`.** Push a branch and open a pull request. Merge after Lint and Test pass. Moving `v1`
+- **Callers pin `@v1`.** Changes reach `main` by pull request ("Branches and pull requests" above). Moving `v1`
   requires a separate manual CI run on `main` with explicit release approval. Check README "Versioning"
   for the cross-repo rehearsal and rollback. A breaking change gets `v2`.
 - `scripts/` run as root on servers: keep them small, reviewed, and passing `shellcheck` (CI's Lint job).
 - Use LF line endings.
-- Commit and push only when the user asks.
+- Commit, push, open a pull request and merge only when the user asks. Never commit on `main`.
 - Work is tracked in `TASKS.md`, `DONE_TASKS.md` and `CHANGELOG.md` at the repo root, in the format and with the rules
   of [examples/AGENTS.md](examples/AGENTS.md), "Backlog: TASKS.md and CHANGELOG.md".
 - **Human steps** are tasks of their own, tagged `[HUMAN]`, never a sentence inside another task; the tasks that need
