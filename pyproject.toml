@@ -22,6 +22,7 @@ packages = ["src/site_hosting"]
 # Allow-list files in edge. A checkout may also hold an operator's credentials.
 [tool.hatch.build.targets.wheel.force-include]
 "sites.EXAMPLE.yaml" = "site_hosting/data/sites.EXAMPLE.yaml"
+"apache" = "site_hosting/data/apache"
 "scripts" = "site_hosting/data/scripts"
 "examples" = "site_hosting/data/examples"
 "edge/deploy.py" = "site_hosting/data/edge/deploy.py"

@@ -89,6 +89,7 @@ def test():
         server("test", "!", "-e", SITE + "/html/obsolete")
         server("test", "!", "-e", "/var/www/example.test-other")
         stall.result()
+        server("bash", "tests/shared.sh")
 
 
 def down():

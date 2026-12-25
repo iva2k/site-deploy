@@ -27,6 +27,9 @@ python3 examples/starter/new-site.py ../business --domain example.com --site-roo
 Then work through the `[Sprint] Launch` tasks in the new `TASKS.md`. The DNS and edge steps depend on the server: the
 operator fills in the "This server" section at the end of the new `AGENTS.md`.
 
+Install the shared Apache settings first with `sudo /opt/site-hosting/scripts/site-apply-conf.sh --shared`.
+Override individual headers after the Include in the site's conf, including HSTS after renewal.
+
 ## The template
 
 [`template/repo/`](template/repo) goes to the repo root and [`template/site/`](template/site) to the site root; file

@@ -158,6 +158,14 @@ This makes the user `deploy-example-com-app`, the directory `/var/www/example.co
       SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
 ```
 
+## Shared settings
+
+Before the first starter vhost, run `site-hosting apply-conf --shared` or
+`sudo /opt/site-hosting/scripts/site-apply-conf.sh --shared`. Read the diff carefully.
+The installed copy at /etc/apache2/site-hosting/static-site.conf affects every vhost that includes it.
+Put site-specific header overrides after Include and raise HSTS only after a successful renewal.
+The installer tests the complete Apache configuration and restores the previous copy on failure.
+
 ## Change a vhost conf
 
 Edit the conf in the site repo and push. The deploy run warns **Vhost conf not applied**. Then repeat step 5. Content and `.htaccess` changes don't need this step.

@@ -15,7 +15,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
   -subj '/CN=Test CA' -keyout /run/ca.key -out /credentials/ca.pem
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
   -subj '/CN=example.test' -keyout /edge/test.key -out /run/test.csr
-openssl x509 -req -days 1 -in /run/test.csr -CA /credentials/ca.pem -CAkey /run/ca.key \
+openssl x509 -req -days 45 -in /run/test.csr -CA /credentials/ca.pem -CAkey /run/ca.key \
   -extfile <(echo 'subjectAltName=DNS:example.test,DNS:www.example.test') -out /edge/test.crt
 cat > /edge/dynamic/test.yml <<EOF
 tls:
@@ -25,4 +25,5 @@ tls:
 EOF
 
 apache2ctl start
+scripts/site-apply-conf.sh --shared --yes
 exec /usr/sbin/sshd -D -e

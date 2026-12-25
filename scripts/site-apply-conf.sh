@@ -21,6 +21,9 @@ enabled_dir=/etc/apache2/sites-enabled
 site=""
 conf=""
 assume_yes=0
+shared=0
+common=/etc/apache2/site-hosting/static-site.conf
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 usage() {
   cat <<EOF
@@ -31,6 +34,7 @@ Review and install the vhost conf deployed with a site.
   <site>          site name, e.g. example.com; installed as $avail_dir/<site>.conf
 
 Options:
+  --shared        review and install the shared static-site.conf alone
   --conf PATH     deployed conf to install (default: <root>/<site>/<site>.conf).
                   It is read as the site's deploy user.
   --root DIR      parent directory of sites (default: $root_dir)
@@ -46,6 +50,7 @@ need() { if [ $# -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi; }
 
 while [ $# -gt 0 ]; do
   case $1 in
+    --shared) shared=1; shift ;;
     --conf)    need "$@"; conf=$2; shift 2 ;;
     --root)    need "$@"; root_dir=$2; shift 2 ;;
     --yes)     assume_yes=1; shift ;;
@@ -55,6 +60,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$shared" = 1 ]; then
+  [ -z "$site$conf" ] || die "--shared takes no site or --conf"
+  site=static-site
+fi
 [ -n "$site" ] || { usage >&2; exit 2; }
 [[ $site =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "not a valid site name: $site"
 root_dir=${root_dir%/}
@@ -64,8 +73,14 @@ src=${conf:-$site_dir/$site.conf}
 dst=$avail_dir/$site.conf
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"
-[ -d "$site_dir" ] || die "$site_dir not found"
-owner=$(stat -c %U -- "$site_dir")
+if [ "$shared" = 1 ]; then
+  src=$script_dir/../apache/static-site.conf
+  dst=$common
+  owner=root
+else
+  [ -d "$site_dir" ] || die "$site_dir not found"
+  owner=$(stat -c %U -- "$site_dir")
+fi
 cd /  # some commands below run as $owner, who may not be able to read the cwd
 
 tmp=$(mktemp -d)
@@ -87,7 +102,11 @@ else
   old=/dev/null
 fi
 
-enabled=0
+if [ "$shared" = 0 ] && grep -Eq '^[[:space:]]*Include /etc/apache2/site-hosting/static-site\.conf$' "$tmp/new" &&
+   [ ! -f "$common" ]; then
+  die "install the shared settings first: sudo $script_dir/site-apply-conf.sh --shared"
+fi
+enabled=$shared
 if [ -e "$enabled_dir/$site.conf" ]; then enabled=1; fi
 if [ "$old" != /dev/null ] && [ "$enabled" = 1 ] && cmp -s -- "$old" "$tmp/new"; then
   say "$dst is up to date and enabled; nothing to do"
@@ -106,7 +125,7 @@ fi
 # outside this site's directory or run programs.
 flag='^[[:space:]]*((LoadModule|LoadFile|Include|IncludeOptional|User|Group|ServerRoot|PidFile|Mutex|RewriteMap|ScriptAlias|ScriptAliasMatch|Action|ProxyPass|ProxyPassMatch|Define|PassEnv|SetEnv[[:space:]]+LD_[A-Z_]*)[[:space:]]|(CustomLog|ErrorLog|TransferLog|GlobalLog)[[:space:]]+"?[|])'
 echo
-if grep -nEi -- "$flag" "$tmp/new" > "$tmp/flagged"; then
+if grep -nEi -- "$flag" "$tmp/new" | grep -Ev '^[0-9]+:[[:space:]]*Include /etc/apache2/site-hosting/static-site\.conf$' > "$tmp/flagged"; then
   warn "look closely at these lines, which can reach beyond the site:"
   sed 's/^/    /' "$tmp/flagged" >&2
 fi
@@ -121,6 +140,7 @@ if [ "$assume_yes" != 1 ]; then
   esac
 fi
 
+if [ "$shared" = 1 ]; then install -d -m 0755 /etc/apache2/site-hosting; fi
 had_old=0
 if [ -e "$dst" ] || [ -L "$dst" ]; then
   cp -P -- "$dst" "$tmp/old"
@@ -129,7 +149,7 @@ fi
 rm -f -- "$dst"
 install -o root -g root -m 0644 -- "$tmp/new" "$dst"
 newly_enabled=0
-if [ ! -e "$enabled_dir/$site.conf" ]; then
+if [ "$shared" = 0 ] && [ ! -e "$enabled_dir/$site.conf" ]; then
   a2ensite -q "$site"
   newly_enabled=1
 fi
