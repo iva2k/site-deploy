@@ -26,7 +26,7 @@ terminates TLS. Agents: read [AGENTS.md](AGENTS.md) first.
 | What | Value |
 | --- | --- |
 | Canonical name | `{{canonical}}`; every other name redirects to it with a 301 |
-| Domains | `{{domain}}`{{#if aliases}}, and {{aliases}} redirecting to it{{/if}}, each with and without `www.` |
+| Domains | `{{domain}}`{{#if aliases}}, and {{aliases}} redirecting to it{{/if}} ({{names}}) |
 | Site root | {{#if in_folder}}`{{site_root}}/`: only it is uploaded{{/if}}{{#if at_root}}the repo root{{/if}} |
 | Deploy path | `/var/www/{{domain}}`, DocumentRoot `/var/www/{{domain}}/html` |
 | Deploy user | `{{deploy_user}}`: owns the deploy path, no sudo |
@@ -60,5 +60,10 @@ sudo /opt/site-hosting/scripts/site-apply-conf.sh {{domain}}
 
 ## First-time setup
 
+{{#if launch}}
 The `[Sprint] Launch` tasks in [TASKS.md](TASKS.md), in order. They follow AGENTS.md, "Adding a site"; the DNS and
-edge steps depend on the server, which AGENTS.md's "This server" describes.
+edge steps depend on the server, which AGENTS.md's "This server" describes. Set the repository variable `LIVE_CHECK` to `on` after launch.
+{{/if}}
+{{#if automated}}
+The site command handles deployment and the live check. See TASKS.md for content and HSTS.
+{{/if}}

@@ -1,11 +1,10 @@
 name: Check live site
 
 on:
-  # Uncomment after checking https://{{canonical}}/ from outside (Launch sprint).
-  # workflow_run:
-  #   workflows: [Deploy]
-  #   types: [completed]
-  #   branches: [main]
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -13,7 +12,7 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'workflow_dispatch' || (vars.LIVE_CHECK == 'on' && github.event.workflow_run.conclusion == 'success')
     concurrency:
       group: check-live-site
       cancel-in-progress: true

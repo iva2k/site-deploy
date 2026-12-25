@@ -33,29 +33,26 @@ def lint(root):
 
 lint(Path("."))
 with tempfile.TemporaryDirectory() as tmp:
-    for layout in ([], ["--site-root", "web", "--canonical", "apex"]):
-        root = Path(tmp) / ("folder" if layout else "root")
-        subprocess.run(
-            [
-                sys.executable,
-                "examples/starter/new-site.py",
-                root,
-                "--domain",
-                "example.com",
-                "--alias",
-                "example.net",
-                *layout,
-            ],
-            check=True,
-        )
-        for path in root.rglob("*"):
-            if path.is_file() and path.name != "AGENTS.md":
-                assert not re.search(r"(?<!\$)\{\{", path.read_text("utf8")), path
-        for file in ("deploy", "check-site"):
-            assert "@v1" in (root / f".github/workflows/{file}.yml").read_text("utf8")
-        lint(root)
-        check = root / ".github/workflows/check-site.yml"
-        check.write_bytes(
-            check.read_bytes().replace(b"  # workflow_run:", b"  workflow_run:").replace(b"  #   ", b"    ")
-        )
-        lint(root)
+    for automated in (False, True):
+        for layout in ([], ["--site-root", "web", "--canonical", "apex"]):
+            root = Path(tmp) / str(automated) / ("folder" if layout else "root")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "examples/starter/new-site.py",
+                    root,
+                    "--domain",
+                    "example.com",
+                    "--alias",
+                    "example.net",
+                    *layout,
+                    *(["--no-launch-tasks"] if automated else []),
+                ],
+                check=True,
+            )
+            for path in root.rglob("*"):
+                if path.is_file() and path.name != "AGENTS.md":
+                    assert not re.search(r"(?<!\$)\{\{", path.read_text("utf8")), path
+            for file in ("deploy", "check-site"):
+                assert "@v1" in (root / f".github/workflows/{file}.yml").read_text("utf8")
+            lint(root)

@@ -20,6 +20,8 @@ python3 examples/starter/new-site.py ../business --domain example.com --site-roo
 | `--name`, `--description` | the domain, the name | The page's title and its one-line description, in HTML as written. |
 | `--site-root` | the repo root | Folder of the repo that holds the site. Only it is uploaded; the workflow and `.gitattributes` stay at the repo root. |
 | `--skip-existing` | stop | Keep files that exist already. Without it, the run writes nothing when any exists, and lists them. |
+| `--no-launch-tasks` | off | Keep only content and HSTS tasks for an automated launch. |
+| `--no-www DOMAIN` | none | Omit the www name for this domain. |
 | `--dry-run` | | List the files without writing them. |
 
 Then work through the `[Sprint] Launch` tasks in the new `TASKS.md`. The DNS and edge steps depend on the server: the
@@ -50,4 +52,4 @@ What it starts from:
 - **Deploy** calls `deploy-rsync.yml@v1` and writes a deploy stamp outside the DocumentRoot. A site in a folder
   deploys only when that folder or the workflow changes.
 - **Check live site** calls `check-site.yml@v1` to compare the canonical page with the deployed `html/index.html`.
-  It starts out manual. The Launch sprint enables automatic checks once the site is reachable from outside.
+  Manual runs always work. Set the repository variable `LIVE_CHECK` to `on` after launch.

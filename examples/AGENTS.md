@@ -212,7 +212,7 @@ In this order; each step's details are in the repo that owns it.
    returns the server's address before the edge requests a certificate: Let's Encrypt limits retries after failures.
 6. **Check from outside:** `https://` on every name gives the same codes as step 4. `000` means the certificate isn't
    ready yet: look at the edge's Traefik log.
-7. **Enable Check live site** by uncommenting the `workflow_run` block in `.github/workflows/check-site.yml`.
+7. **Enable Check live site** by setting the repository variable `LIVE_CHECK` to `on`.
    Check the first run against the canonical URL.
 
 <!-- ===== This server: below this line, this repo's own part; above it, site-hosting's examples/AGENTS.md. ===== -->

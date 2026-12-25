@@ -104,7 +104,7 @@ The job opens one SSH connection and every step reuses it. It tries up to 3 time
 
 **Check live site** runs separately after a successful **Deploy** on `main`. A green deploy and a red check mean the upload succeeded but the runner couldn't get the expected page over HTTPS. The check changes nothing on the server and rolls nothing back.
 
-In the site repo, add `.github/workflows/check-site.yml`. Set `workflows` to the deploy workflow's `name`, `url` to the canonical URL that returns HTTP 200 directly, and `file` to the matching file **from the repo root** (for example, `web/html/index.html` for a site in `web/`). The [starter](examples/starter/template/repo/.github/workflows/check-site.yml) leaves the `workflow_run` block commented out until you've installed the vhost, set up DNS and the edge, and opened the site from outside.
+In the site repo, add `.github/workflows/check-site.yml`. Set `workflows` to the deploy workflow's `name`, `url` to the canonical URL that returns HTTP 200 directly, and `file` to the matching file **from the repo root** (for example, `web/html/index.html` for a site in `web/`). The [starter](examples/starter/template/repo/.github/workflows/check-site.yml) checks after successful deployments when the repository variable `LIVE_CHECK` is `on`. Set it after opening the site from outside. Manual checks always work.
 
 ```yaml
 name: Check live site
@@ -121,7 +121,7 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'workflow_dispatch' || (vars.LIVE_CHECK == 'on' && github.event.workflow_run.conclusion == 'success')
     concurrency:
       group: check-live-site
       cancel-in-progress: true
@@ -151,7 +151,7 @@ Run `python tests/run.py` with Python 3 and Docker Compose on Linux or Windows w
 
 For separate steps, run `python tests/run.py up`, `python tests/run.py test` and `python tests/run.py down`. A failed start or test cleans up automatically. Run `down` after a successful split run or an interrupted session. The one-command run always tears down the stack.
 
-[CI](.github/workflows/ci.yml) runs the same suite and exercises both composite actions on the runner. Only the runner publishes ports, on loopback. Lint checks the workflows and both starter layouts with the live check disabled and enabled.
+[CI](.github/workflows/ci.yml) runs the same suite and exercises both composite actions on the runner. Only the runner publishes ports, on loopback. Lint checks the workflows and both starter layouts with and without launch tasks.
 
 ## Versioning
 

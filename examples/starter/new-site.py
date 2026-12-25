@@ -62,7 +62,10 @@ def site_values(args: argparse.Namespace) -> dict[str, str]:
                 f'--name and --description go into HTML as they are: leave out < > " & \\ {{ }} and `: {text}'
             )
     canonical = args.domain if args.canonical == "apex" else f"www.{args.domain}"
-    names = [n for d in domains for n in (d, f"www.{d}")]
+    no_www = set(args.no_www)
+    if args.domain in no_www:
+        canonical = args.domain
+    names = [n for d in domains for n in ([d] if d in no_www else [d, f"www.{d}"])]
     redirects = [n for n in names if n != canonical]
     site_root = args.site_root.strip("/") or "."
     if site_root != "." and (site_root.startswith(".") or "\\" in site_root):
@@ -75,7 +78,10 @@ def site_values(args: argparse.Namespace) -> dict[str, str]:
         "initial": (args.name or args.domain)[0].upper(),
         "description": args.description or f"{args.name or args.domain}.",
         "deploy_user": "deploy-" + args.domain.replace(".", "-"),
-        "redirect_name": redirects[0],
+        "redirect_name": redirects[0] if redirects else "",
+        "names": " ".join(names),
+        "launch": "" if args.no_launch_tasks else "yes",
+        "automated": "yes" if args.no_launch_tasks else "",
         "redirect_aliases": " ".join(redirects[1:]),
         "domains": " ".join(domains),
         "aliases": ", ".join(f"`{d}`" for d in args.alias),
@@ -105,7 +111,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("repo", type=Path, help="the site repo's folder (created if missing)")
     ap.add_argument("--domain", required=True, help="the site's main domain, such as example.com")
-    ap.add_argument("--alias", action="append", default=[], help="another domain that redirects to the site (repeat)")
+    ap.add_argument(
+        "--alias", action="append", default=[], help="another domain that redirects to the site (repeat)"
+    )
     ap.add_argument("--name", help="the site's display name (default: the domain)")
     ap.add_argument("--description", help="one sentence for search results and link previews")
     ap.add_argument(
@@ -114,8 +122,14 @@ def main() -> int:
         default="www",
         help="serve the site at www.<domain> (default) or at <domain>",
     )
-    ap.add_argument("--site-root", default=".", help="folder of the repo that holds the site (default: the repo root)")
-    ap.add_argument("--skip-existing", action="store_true", help="keep files that already exist instead of stopping")
+    ap.add_argument(
+        "--site-root", default=".", help="folder of the repo that holds the site (default: the repo root)"
+    )
+    ap.add_argument(
+        "--skip-existing", action="store_true", help="keep files that already exist instead of stopping"
+    )
+    ap.add_argument("--no-www", action="append", default=[], metavar="DOMAIN", help="omit www for this domain")
+    ap.add_argument("--no-launch-tasks", action="store_true", help="keep only content and HSTS tasks")
     ap.add_argument("--dry-run", action="store_true", help="list the files without writing them")
     args = ap.parse_args()
     args.domain = args.domain.lower()
@@ -135,7 +149,7 @@ def main() -> int:
         if state == "write":
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(text.encode("utf-8"))
-    if not args.dry_run:
+    if not args.dry_run and not args.no_launch_tasks:
         print(
             f'\nNext: the [Sprint] Launch tasks in {values["site_path"]}TASKS.md, and the "This server"'
             " section of AGENTS.md, which the server's operator fills in."
