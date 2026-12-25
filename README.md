@@ -110,7 +110,7 @@ The secrets live in the site repo's `production` environment. GitHub still requi
 
 | Variable | Value |
 | --- | --- |
-| `DEPLOY_SSH_DEBUG` | Optional, in the site repo or its environment. `1` adds the **Debug SSH** step: host key fingerprints, expected and live, and a verbose log of the connection. Rerunning a job with debug logging does the same. The log can show the server's address, so unset it when you're done. |
+| `DEPLOY_SSH_DEBUG` | Optional, in the site repo or its environment. `1` adds to the log of the step **Connect, upload and check the vhost conf**: host key fingerprints, expected and live, and a verbose log of the connection. Rerunning a job with debug logging does the same. The log can show the server's address, so unset it when you're done. |
 
 ### The SSH connection
 

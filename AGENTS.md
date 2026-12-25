@@ -8,6 +8,8 @@ Traefik and its deploy) and the templates site repos copy (`examples/`). The REA
 - **This repo is public, and names only public repos.** Code, docs, comments, examples and commit messages name no
   private repo, no particular server and no particular operator's setup. A server's own config, secrets and
   operation live with whoever runs it; describe them here only in general terms ("the server", "the edge config").
+  One exception: `site-hosting-dummy`, the private repo of the dummy site that rehearses releases. It belongs to this
+  repo, so the backlog and commands may name it, but not its domain or server.
 - **Nothing server-specific.** Host names, users, keys, addresses and domain lists come from the caller: the site
   repo's workflow inputs and secrets, or the edge's `--config` and `--env-file`.
 - **`examples/AGENTS.md` is shared:** site repos keep everything above its "This server" marker unchanged and write
@@ -15,7 +17,7 @@ Traefik and its deploy) and the templates site repos copy (`examples/`). The REA
 - **Callers pin `@v1`.** Push a branch and open a pull request. Merge after Lint and Test pass. Moving `v1`
   requires a separate manual CI run on `main` with explicit release approval. Check README "Versioning"
   for the cross-repo rehearsal and rollback. A breaking change gets `v2`.
-- `scripts/` run as root on servers: keep them small, reviewed, and passing `shellcheck` (the Lint workflow).
+- `scripts/` run as root on servers: keep them small, reviewed, and passing `shellcheck` (CI's Lint job).
 - Use LF line endings.
 - Commit and push only when the user asks.
 - Work is tracked in `TASKS.md`, `DONE_TASKS.md` and `CHANGELOG.md` at the repo root, in the format and with the rules

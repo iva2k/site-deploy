@@ -293,4 +293,4 @@ If all three attempts fail, something is blocking the runner. Check in this orde
 
    `Accepted publickey for deploy-...` means that the connection arrived, and the cause is elsewhere. No line from an unknown address at that time means that it was dropped on the way: go back to 2 and 3.
 
-For more detail, set the variable `DEPLOY_SSH_DEBUG` to `1` in the site repo, or rerun the job with debug logging. The **Debug SSH** step then shows the expected and live host key fingerprints and a verbose log of the last attempt. It runs `ssh-keyscan`, whose extra connections can themselves trip a rate limiter or an `aggressive` fail2ban jail, so unset the variable when you're done.
+For more detail, set the variable `DEPLOY_SSH_DEBUG` to `1` in the site repo, or rerun the job with debug logging. The step **Connect, upload and check the vhost conf** then shows the expected and live host key fingerprints and a verbose log of the last attempt. It runs `ssh-keyscan`, whose extra connections can themselves trip a rate limiter or an `aggressive` fail2ban jail, so unset the variable when you're done.
