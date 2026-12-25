@@ -2,6 +2,14 @@
 
 Reverse-proxies named subdomains from the public internet to machines on the LAN, with automatic Let's Encrypt certificates. Standalone stack - sits in front of any number of LAN hosts and is the only component that needs the router's port forwards.
 
+## Compare with the server
+
+`site-hosting edge diff server --config config.yaml` uses one SSH connection and returns 0 for
+identical files, 1 for changes and 2 for an error. Deployment shows this comparison too.
+Use `--sites sites.yaml` to supply Apache domains. No live .env is read. Each new deployment
+saves only the names of variables in .site-hosting-env-keys. The first comparison on an older
+install has no baseline for those names. Manual .env edits are outside this comparison.
+
 ## Topology
 
 ```text

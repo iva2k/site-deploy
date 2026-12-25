@@ -27,14 +27,16 @@ def main() -> int:
 
 def run() -> int:
     args = sys.argv[1:]
-    if args[:2] == ["edge", "deploy"]:
-        sys.argv = ["site-hosting edge deploy", *args[2:]]
-        return runpy.run_path(str(resource("edge/deploy.py")))["main"]()
+    if args[:2] in (["edge", "deploy"], ["edge", "diff"]):
+        sys.argv = ["site-hosting edge " + args[1], *args[2:]]
+        return runpy.run_path(str(resource("edge/deploy.py")))["main"](diff_only=args[1] == "diff")
     parser = argparse.ArgumentParser(prog="site-hosting", description=__doc__)
     parser.add_argument("--version", action="version", version=version_label())
     commands = parser.add_subparsers(required=True, dest="command")
     edge = commands.add_parser("edge", help="Operate Traefik")
-    edge.add_subparsers(required=True).add_parser("deploy", help="Render or deploy the edge")
+    sub = edge.add_subparsers(required=True)
+    sub.add_parser("diff", help="Compare rendered files with the live edge")
+    sub.add_parser("deploy", help="Render or deploy the edge")
     sites = commands.add_parser("sites", help="List sites and aliases")
     sites.add_argument("--config", default=DEFAULT, help="inventory file or - for stdin")
     health = commands.add_parser("check", help="Check HTTPS, Apache and deployed content")

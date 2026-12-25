@@ -87,7 +87,7 @@ from urllib.parse import urlparse
 HERE = Path(__file__).resolve().parent
 if (HERE.parent / "src/site_hosting").is_dir():
     sys.path.insert(0, str(HERE.parent / "src"))
-from site_hosting import config_dir  # noqa: E402
+from site_hosting import config_dir, edge_diff  # noqa: E402
 
 LOCAL = config_dir()
 
@@ -1944,6 +1944,7 @@ def build_unified_deploy_script(
         add("PASSWORD=")
     add(f"WANT_SUDO={'1' if use_sudo else '0'}")
     add(f"REMOTE_DIR={shlex.quote(remote_dir)}")
+    add('case "$REMOTE_DIR" in "~/"*) REMOTE_DIR="$HOME/${REMOTE_DIR:2}";; /*) ;; *) REMOTE_DIR="$HOME/$REMOTE_DIR";; esac')
     add("")
 
     # ---- sudo helper ----
@@ -1961,7 +1962,7 @@ def build_unified_deploy_script(
     add("HAS_DIR=0")
     add('SELF_TRAEFIK_ID=""')
     add('SELF_TRAEFIK_STATE=""')
-    add('if eval cd "$REMOTE_DIR" 2>/dev/null; then')
+    add('if cd -- "$REMOTE_DIR" 2>/dev/null; then')
     add("    HAS_DIR=1")
     add("    SELF_TRAEFIK_ID=$(docker compose ps -q traefik 2>/dev/null)")
     add('    if [ -n "$SELF_TRAEFIK_ID" ]; then')
@@ -2063,7 +2064,7 @@ def build_unified_deploy_script(
     if do_backup:
         backup_paths = " ".join(shlex.quote(relpath) for relpath, _ in files)
         add('echo "=== backup existing config ==="')
-        add('if eval cd "$REMOTE_DIR" 2>/dev/null; then')
+        add('if cd -- "$REMOTE_DIR" 2>/dev/null; then')
         add("    TS=$(date +%Y%m%d-%H%M%S)")
         add(f"    for f in {backup_paths}; do")
         add('        if [ -f "$f" ]; then')
@@ -2082,7 +2083,7 @@ def build_unified_deploy_script(
     # Without this check a directory that can't be made or entered sends the
     # files, .env included, to the login directory instead.
     add(
-        'eval mkdir -p "$REMOTE_DIR" "$REMOTE_DIR/dynamic" && eval cd "$REMOTE_DIR" || '
+        'mkdir -p -- "$REMOTE_DIR" "$REMOTE_DIR/dynamic" && cd -- "$REMOTE_DIR" || '
         '{ echo "  FAIL: could not create or enter $REMOTE_DIR"; exit 21; }'
     )
     # Overwriting a file keeps its mode, and older deploys left .env and its
@@ -2364,7 +2365,7 @@ def deploy_all(args: argparse.Namespace) -> int:
     return 0 if all(outcome == "ok" for _, outcome in results) else 1
 
 
-def main() -> int:
+def main(diff_only: bool = False) -> int:
     """Entry point: parse args, discover tools, set up multiplex master, deploy."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument(
@@ -2466,6 +2467,9 @@ def main() -> int:
     )
     parser.add_argument("--sites", help="replace apache.domains from a site inventory (or -)")
     args = parser.parse_args()
+    args.diff_only=diff_only
+    if diff_only and (args.list or args.forget or args.server_only or args.render_only):
+        parser.error("diff takes only a server and rendering options")
     if args.sites:
         from site_hosting.sites import load
         args.inventory=load(args.sites)
@@ -2476,6 +2480,10 @@ def main() -> int:
     if args.server_only and (args.no_server or args.render_only is not None):
         parser.error("--server-only does not go with --no-server or --render-only")
 
+    if diff_only and not args.ssh_target:
+        parser.error("diff requires an SSH target or --sites")
+    if args.ssh_target and args.ssh_target.startswith("-"):
+        parser.error("invalid SSH target")
     if args.list:
         return list_servers()
     if args.ssh_target is None:
@@ -2503,7 +2511,7 @@ def main() -> int:
     if args.remote_dir is None:
         args.remote_dir = DEFAULT_REMOTE_DIR
     rc = deploy_one(args)
-    if rc == 0 and args.render_only is None and not args.server_only and not args.sites:
+    if rc == 0 and not diff_only and args.render_only is None and not args.server_only and not args.sites:
         record_server(args)
     return rc
 
@@ -2544,6 +2552,8 @@ def deploy_one(args: argparse.Namespace) -> int:
     if args.render_only is not None:
         return _deploy(args, None, [], [], sudo_password=None, config=config)
 
+    if args.diff_only:
+        return _deploy(args,find_tools(),[],["-o","BatchMode=yes",*ssh_args(args.identity,args.port)],sudo_password=None,config=config)
     tools = find_tools()
     print("  Discovered toolchain:")
     print(f"    ssh:     {tools.ssh}")
@@ -2851,9 +2861,10 @@ def _deploy(
             default_dns_provider=dns_provider,
         )
 
-        print("\nRendered .env (values hidden):")
-        for line in mask_env_lines(env_text):
-            print(f"  {line}")
+        if not args.diff_only:
+            print("\nRendered .env (values hidden):")
+            for line in mask_env_lines(env_text):
+                print(f"  {line}")
         print("\nRouter / service summary:")
         print(f"  dev1            {dev1_host}  ->  {dev1_url}    [resolver: {dev1_resolver}]")
         print(f"  prod1           {prod1_host}  ->  {prod1_url}    [resolver: {prod1_resolver}]")
@@ -2877,15 +2888,6 @@ def _deploy(
         print(f"\n  Cert resolvers in docker-compose.yml: {', '.join(all_resolvers.keys())}")
         if any(tm == "dns-01-wildcard" for tm, _ in all_resolvers.values()):
             print("  (DNS-01 resolvers need each provider's env vars in .env on the remote)")
-
-        if config:
-            # Skip the confirmation prompt when --config supplied - non-
-            # interactive runs (CI, scripted re-deploys) shouldn't block
-            # on a y/N. The summary above is still printed for the log.
-            print(f"\nProceeding with --config (non-interactive); pushing to {args.ssh_target}:{args.remote_dir}.")
-        elif not confirm(f"Push to {args.ssh_target}:{args.remote_dir} ?"):
-            print("Aborted.")
-            return 1
 
     # Assemble the file payload in memory. No staging dir / no rsync /
     # no scp - the unified bash script base64-decodes each file directly
@@ -2954,6 +2956,13 @@ def _deploy(
         return 0
 
     assert tools is not None, "SSH tools are discovered for every run that pushes"
+    edge_diff.add_manifest(files)
+    result=edge_diff.compare([*ssh_prefix,tools.ssh,*sshopts,args.ssh_target],args.remote_dir,files)
+    if args.diff_only or result==2:
+        return result
+    if not config and not args.reuse and not confirm(f"Push to {args.ssh_target}:{args.remote_dir} ?"):
+        print("Aborted.")
+        return 1
     script = build_unified_deploy_script(
         remote_dir=args.remote_dir,
         sudo_password=sudo_password,
