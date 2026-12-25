@@ -4,6 +4,12 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      verified_sha:
+        description: Full commit tested by the dummy site, if retested
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -12,11 +18,23 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    outputs:
+      v1: ${{ steps.tag.outputs.v1 }}
     steps:
+      - name: Record the v1 object before testing
+        id: tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          tag=$(git ls-remote --exit-code --refs "$repo" refs/tags/v1)
+          echo "v1=${tag%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: shellcheck scripts/*.sh .github/actions/*/*.sh tests/*.sh tests/systemctl tests/bin/* tests/fail/*
+      - run: shellcheck scripts/*.sh .github/scripts/*.sh .github/actions/*/*.sh tests/*.sh tests/systemctl tests/bin/* tests/fail/*
+      - name: Test releases with a temporary Git remote
+        run: bash tests/release.sh
       - run: python3 -m py_compile edge/deploy.py tests/*.py
       - name: Lint workflows and both starter layouts
         run: bash tests/lint.sh
@@ -81,3 +99,23 @@ jobs:
             python3 "$RUNNER_TEMP/site-hosting-test/run.py" down
           fi
           exit "$status"
+
+  release:
+    name: Release
+    needs: [lint, test]
+    if: >-
+      success() && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.repository == 'iva2k/site-hosting'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Verify the tested commit and move v1
+        env:
+          OLD_V1: ${{ needs.lint.outputs.v1 }}
+          VERIFIED_SHA: ${{ inputs.verified_sha }}
+        run: bash .github/scripts/release.sh

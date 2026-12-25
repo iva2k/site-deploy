@@ -12,8 +12,9 @@ Traefik and its deploy) and the templates site repos copy (`examples/`). The REA
   repo's workflow inputs and secrets, or the edge's `--config` and `--env-file`.
 - **`examples/AGENTS.md` is shared:** site repos keep everything above its "This server" marker unchanged and write
   their own part below it. Edit the shared part here, and keep it server-agnostic.
-- **Callers pin `@v1`.** Test a workflow change from a branch on one site first, then move the tag; a change that
-  breaks callers gets `v2` (README, "Versioning").
+- **Callers pin `@v1`.** Push a branch and open a pull request. Merge after Lint and Test pass. Moving `v1`
+  requires a separate manual CI run on `main` with explicit release approval. Check README "Versioning"
+  for the cross-repo rehearsal and rollback. A breaking change gets `v2`.
 - `scripts/` run as root on servers: keep them small, reviewed, and passing `shellcheck` (the Lint workflow).
 - Use LF line endings.
 - Commit and push only when the user asks.

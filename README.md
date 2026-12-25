@@ -122,15 +122,39 @@ For separate steps, run `python tests/run.py up`, `python tests/run.py test` and
 
 ## Versioning
 
-Site repos call `@v1`, a tag that moves forward through compatible changes. To change either workflow:
+Site repos call `@v1`. Moving that tag changes the workflows for every caller on its next run.
+Breaking changes, such as removing an input, get `v2`. Each site switches when its caller is updated.
 
-1. Push the change to a branch, point one site's caller at it (`@my-branch`), and deploy that site.
-2. Merge, then move the tag:
+1. Push a branch and open a pull request against `main`. Merge after **Lint** and **Test** pass.
+   The [main ruleset](.github/rulesets/main.json) requires both checks on an up-to-date pull request,
+   requires zero approvals and blocks force pushes once enabled. A push to `main` runs both checks again.
+2. Before the first release of the composite actions, CI compares both reusable workflows and
+   `.github/actions/` with the commit tested by the dummy site in [#019]. If they differ, pin
+   **both** dummy callers to the candidate's full SHA. Verify the upload from a subdirectory and
+   the automatic HTTPS check at the deployed site commit. Supply that tested site-hosting SHA as
+   `verified_sha` on the release run. Use the same input to request this comparison for later releases.
+3. When ready to release, choose **Actions → CI → Run workflow** on **main**. Leave `verified_sha` empty
+   to use the recorded first rehearsal, or supply a new passing SHA as above. This manual run repeats
+   Lint and Test. Only **Release** gets write access, and only on the original repository's `main`.
+   Do not dispatch CI on `main` just to rerun tests.
 
-   ```bash
-   git tag -f v1 && git push -f origin v1
-   ```
+Lint records the remote tag object ID before testing. Release checks the branch head and pushes
+the tested commit with a lease on that object ID. A stale run, rejected push or failed remote
+verification fails Release. If the token lacks permission, the log gives the equivalent guarded
+commands. Review the current refs before retrying. Never replace the lease with an unconditional force push.
+The summary lists the previous commit, tested commit, rehearsal SHA when checked and verified tag target.
 
-3. A change that breaks callers, such as a renamed or removed input, gets `v2`. Each site moves when you update its caller.
+### Roll back v1
+
+Use the previous and verified commit IDs from the release summary. From a trusted checkout of this repo,
+set `previous` to the known-good commit and `released` to the verified commit being rolled back.
+The lease stops the rollback if another release already moved the tag.
+
+```bash
+git fetch --no-tags origin main &&
+git rev-parse --verify "${previous:?}^{commit}" &&
+git push --force-with-lease="refs/tags/v1:${released:?}" origin "$previous:refs/tags/v1" &&
+test "$(git ls-remote --exit-code --refs origin refs/tags/v1 | cut -f1)" = "$previous"
+```
 
 Changes to `scripts/` reach the server when `/opt/site-hosting` is updated there: `edge/deploy.py` does it after showing you the incoming diff, or you do it by hand (see [server setup](docs/server-setup.md)). Changes to `edge/` reach it with the next `edge/deploy.py` run; `--render-only` writes the files it would push, to compare with the server's first.
