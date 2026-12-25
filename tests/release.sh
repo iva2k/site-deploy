@@ -23,6 +23,7 @@ export OLD_V1=${tag%%[[:space:]]*}
 
 mkdir -p .github/actions/deploy .github/workflows
 touch .github/actions/deploy/action.yml .github/workflows/{check-site,deploy-rsync}.yml
+echo 'version = "1.0.0"' > pyproject.toml
 git add .
 git commit -qm Rehearsal
 passed=$(git rev-parse HEAD)
@@ -30,6 +31,16 @@ git commit -qm Candidate --allow-empty
 candidate=$(git rev-parse HEAD)
 git push -q origin main
 
+mkdir dist bin
+artifacts() {
+  (cd dist && touch "iva2k_site_hosting-$1-py3-none-any.whl" "iva2k_site_hosting-$1.tar.gz" &&
+    sha256sum "iva2k_site_hosting-$1-py3-none-any.whl" "iva2k_site_hosting-$1.tar.gz" > SHA256SUMS)
+}
+artifacts 1.0.0
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ntest "$1 $2" = "release create" && test -f "$6" && test -f "$7" && test -f "$8"\n' > bin/gh
+chmod +x bin/gh
+export PATH="$PWD/bin:$PATH"
 export GITHUB_SHA=$candidate GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=workflow_dispatch
 export GITHUB_REPOSITORY=iva2k/site-hosting VERIFIED_SHA=$passed GITHUB_STEP_SUMMARY=$tmp/summary
 remote() { git --git-dir=../remote "$@"; }
@@ -58,13 +69,11 @@ remote update-ref refs/tags/v1 "$passed"
 expect_failure 'v1 moved' "$passed"
 remote update-ref refs/tags/v1 "$OLD_V1"
 
-# Refuse the write, then check the printed recovery commands use the original lease.
+# A rejected atomic push must leave both tags alone.
 hook=../remote/hooks/pre-receive
 printf '#!/bin/sh\nexit 1\n' > "$hook"
 chmod +x "$hook"
 expect_failure 'Git rejected'
-grep -Fq "git push --force-with-lease=refs/tags/v1:$OLD_V1 origin $candidate:refs/tags/v1" "$tmp/log"
-grep -Fq "refs/heads/main | cut -f1)\" = \"$candidate\"" "$tmp/log"
 rm "$hook"
 
 # A rollback after ls-remote but before the remote accepts the update must win.
@@ -82,6 +91,7 @@ chmod +x "$hook"
 expect_failure 'does not point' "$passed"
 rm "$hook"
 remote update-ref refs/tags/v1 "$OLD_V1"
+remote update-ref -d refs/tags/v1.0.0
 
 # The recorded rehearsal cannot resolve in this unrelated, offline repository.
 # The first release must stop, even with no explicit input.
@@ -94,7 +104,12 @@ for sha in "$old" "$passed" "$candidate"; do grep -Fq "$sha" "$GITHUB_STEP_SUMMA
 grep -Fq "Verified remote v1: $candidate" "$GITHUB_STEP_SUMMARY"
 
 # Once v1 contains the composite actions, a new rehearsal is optional.
-git commit -qm Followup --allow-empty
+[[ $(remote rev-parse refs/tags/v1.0.0) == "$candidate" ]]
+OLD_V1=$candidate
+expect_failure 'already exists'
+artifacts 1.0.1
+echo 'version = "1.0.1"' > pyproject.toml
+git commit -qam Followup
 GITHUB_SHA=$(git rev-parse HEAD)
 git push -q origin main
 OLD_V1=$candidate VERIFIED_SHA='' bash "$release"

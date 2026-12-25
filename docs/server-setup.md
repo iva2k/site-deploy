@@ -10,6 +10,13 @@ From your machine, `python edge/deploy.py user@host --server-only` does steps 1 
 
 ### 1. Apache modules and port
 
+After installing the checkout and enabling headers, review `site-hosting apache status`.
+Run `sudo site-hosting apache install` to configure the loopback port, disable the default :80
+vhost and install missing settings. Review existing files, especially mods-available/status.conf,
+with status before using `--reinstall` to replace them with backups. Use `--page FILE` for
+a custom parking page. Test the inventory and the fallback vhost with `site-hosting apache test`.
+
+
 ```bash
 sudo a2enmod rewrite remoteip deflate expires
 ```
@@ -29,12 +36,12 @@ The repo is public, so a plain clone works:
 sudo git clone https://github.com/iva2k/site-hosting.git /opt/site-hosting
 ```
 
-Keep the clone root-owned, because the scripts run as root. To update it, read what's coming before you merge it (or let `edge/deploy.py` show you):
+Keep the clone root-owned, because the scripts run as root. To update it, read the release diff before switching (or let `edge/deploy.py` show you):
 
 ```bash
 sudo git -C /opt/site-hosting fetch
-sudo git -C /opt/site-hosting log -p HEAD..origin/main
-sudo git -C /opt/site-hosting merge --ff-only origin/main
+sudo git -C /opt/site-hosting diff HEAD v1.0.0
+sudo git -C /opt/site-hosting checkout --detach v1.0.0
 ```
 
 ### 3. rsync and rrsync
@@ -46,7 +53,31 @@ sudo apt install rsync python3
 ls -l /usr/bin/rrsync
 ```
 
+## Check a site
+
+`site-hosting check example.com` checks the site and its aliases. Omit the name to check them all.
+TLS checks use the system trust store and flag certificates with less than 14 days left.
+Names must give 200 or redirect directly with 301 to the canonical HTTPS URL.
+Header checks report custom CSP settings. The vhost and deploy checks need `sudo -v` or root
+to compare the enabled conf, DEPLOY.json and the served page with deployed files.
+Use `--only cert,names,headers` for a workstation or `--json` for an array of results.
+Exit 0 means healthy, 1 a difference, 2 an incomplete check (including a skipped privileged area).
+Requests on the server use its own DNS and routes. The outside view comes from check-site.yml.
+
 ## Add a site
+
+Run `site-hosting plan example.com`, then `site-hosting add example.com` as the operator on the server.
+Omit the domain to select a pending site. Bring up DNS and edge certificates first, using the parking vhost.
+Install a recent GitHub CLI from GitHub's apt repository (check `gh variable --help`), configure a GitHub
+SSH push key, git user.name and user.email, and use a login session with XDG_RUNTIME_DIR on tmpfs.
+Use an account with repository creation, workflow and environment administration rights. Sign out of gh
+first and unset token variables. The command uses browser device login and deletes the temporary login
+and deploy key directories on exit. Review the file list before publishing and read the Apache diff.
+Repositories default to private. Use --public only without --server-notes. Existing site files stay in place.
+For an interrupted launch repeat the command with the same options. Use `site-hosting apply-conf`
+to review changed vhosts. A site with conf_command prints its own installer for you to run.
+
+### Manual setup
 
 The examples below use `example.com`. Replace it with the site name everywhere.
 
@@ -134,11 +165,24 @@ This makes the user `deploy-example-com-app`, the directory `/var/www/example.co
       SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
 ```
 
+## Shared settings
+
+Before the first starter vhost, run `site-hosting apply-conf --shared` or
+`sudo /opt/site-hosting/scripts/site-apply-conf.sh --shared`. Read the diff carefully.
+The installed copy at /etc/apache2/site-hosting/static-site.conf affects every vhost that includes it.
+Put site-specific header overrides after Include and raise HSTS only after a successful renewal.
+The installer tests the complete Apache configuration and restores the previous copy on failure.
+
 ## Change a vhost conf
 
 Edit the conf in the site repo and push. The deploy run warns **Vhost conf not applied**. Then repeat step 5. Content and `.htaccess` changes don't need this step.
 
 ## Rotate a deploy key
+
+Run `site-hosting new-key example.com` with the same login prerequisites as add. It authorizes the
+new public key alongside the old one and removes the others only after a successful deploy of main.
+After an interruption run new-key again to complete rotation. For manual rotation with an external
+ed25519 key, use site-setup.sh --public-key FILE, then --only-key FILE after proving the new key.
 
 ```bash
 sudo /opt/site-hosting/scripts/site-setup.sh example.com --ssh-host <host> --new-key
@@ -249,4 +293,4 @@ If all three attempts fail, something is blocking the runner. Check in this orde
 
    `Accepted publickey for deploy-...` means that the connection arrived, and the cause is elsewhere. No line from an unknown address at that time means that it was dropped on the way: go back to 2 and 3.
 
-For more detail, set the variable `DEPLOY_SSH_DEBUG` to `1` in the site repo, or rerun the job with debug logging. The **Debug SSH** step then shows the expected and live host key fingerprints and a verbose log of the last attempt. It runs `ssh-keyscan`, whose extra connections can themselves trip a rate limiter or an `aggressive` fail2ban jail, so unset the variable when you're done.
+For more detail, set the variable `DEPLOY_SSH_DEBUG` to `1` in the site repo, or rerun the job with debug logging. The step **Connect, upload and check the vhost conf** then shows the expected and live host key fingerprints and a verbose log of the last attempt. It runs `ssh-keyscan`, whose extra connections can themselves trip a rate limiter or an `aggressive` fail2ban jail, so unset the variable when you're done.

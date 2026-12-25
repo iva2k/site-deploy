@@ -34,9 +34,7 @@ def run_check(reason, url=URL, file="html/index.html", timeout=None, **overrides
             **overrides,
         )
         subprocess.run(["bash", ACTION / "validate.sh"], env=env, check=True)
-        result = subprocess.run(
-            ["bash", ACTION / "check.sh"], env=env, capture_output=True, text=True, timeout=40
-        )
+        result = subprocess.run(["bash", ACTION / "check.sh"], env=env, capture_output=True, text=True, timeout=40)
         if timeout == "retry":
             attempts = [reason, SUCCESS]
         else:

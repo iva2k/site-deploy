@@ -32,12 +32,49 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: shellcheck scripts/*.sh .github/scripts/*.sh .github/actions/*/*.sh tests/*.sh tests/systemctl tests/bin/* tests/fail/*
-      - name: Test releases with a temporary Git remote
-        run: bash tests/release.sh
-      - run: python3 -m py_compile edge/deploy.py tests/*.py
-      - name: Lint workflows and both starter layouts
-        run: bash tests/lint.sh
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - run: ./code --no-open
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - run: poe check
+      - run: poe test
+      - run: poe release-test
+      - run: poe build
+      - run: cd dist && sha256sum -- *.whl *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  wheel:
+    needs: lint
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.x']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\code.ps1 --no-open
+          .\code.cmd --no-open
+          .\.venv\Scripts\poe wheel
+      - if: runner.os == 'Linux'
+        run: ./code --no-open && .venv/bin/poe wheel
 
   test:
     name: Test
@@ -102,7 +139,7 @@ jobs:
 
   release:
     name: Release
-    needs: [lint, test]
+    needs: [lint, test, wheel]
     if: >-
       success() && github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' && github.repository == 'iva2k/site-hosting'
@@ -114,8 +151,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Verify the tested commit and move v1
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - name: Verify the tested commit and publish the release
         env:
+          GH_TOKEN: ${{ github.token }}
           OLD_V1: ${{ needs.lint.outputs.v1 }}
           VERIFIED_SHA: ${{ inputs.verified_sha }}
         run: bash .github/scripts/release.sh

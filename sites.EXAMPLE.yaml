@@ -1,0 +1,23 @@
+server:
+  host: example.com
+  ssh: example
+  directory: /opt/site-hosting
+  edge_dir: ~/site-edge
+domains:
+  - name: example.com
+    tls_mode: http-01
+    site:
+      name: Example
+      repo: example/site
+      path: web
+      canonical: www
+  - name: example.net
+    alias_of: example.com
+  - name: blog.example.com
+    www: false
+    tls_mode: dns-01-wildcard
+    dns_provider: cloudflare
+    site:
+      name: Blog
+      repo: example/blog
+      conf_command: sudo /usr/local/bin/install-blog

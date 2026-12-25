@@ -7,4 +7,4 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && echo 'ServerName example.test' >> /etc/apache2/apache2.conf
 WORKDIR /repo
 COPY . .
-RUN chmod 755 scripts/*.sh tests/bin/* tests/fail/* && install -m 755 tests/systemctl /usr/local/bin/systemctl
+RUN chmod 755 bin/site-hosting scripts/*.sh tests/bin/* tests/fail/* && install -m 755 tests/systemctl /usr/local/bin/systemctl

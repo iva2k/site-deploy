@@ -2,6 +2,46 @@
 
 Shared hosting for static sites that Apache serves from one server behind Traefik. Sites are published from GitHub Actions with rsync over SSH; Traefik terminates TLS and routes each domain to Apache. Each site repo keeps its own content and vhost conf. This repo holds the workflows they call, the server scripts they share, and the edge stack in front of them. Nothing server-specific lives here: the server's own edge config and secrets stay with whoever runs it.
 
+## Install
+
+Use Python 3.10 or newer. Before the first PyPI release, install a reviewed commit in a virtual environment
+with `pip install git+https://github.com/iva2k/site-hosting@<commit>`. Run `site-hosting --version` and `site-hosting --help`.
+The installed edge command looks for config.yaml, .env and servers.json under %APPDATA%/site-hosting
+on Windows or $XDG_CONFIG_HOME/site-hosting (default ~/.config/site-hosting) on Unix.
+A checkout keeps them under edge/. Try the renderer with
+`site-hosting edge deploy server --config tests/edge.yaml --render-only out`.
+
+On Debian and Ubuntu the server step installs python3-yaml and links /usr/local/bin/site-hosting
+to the root-owned checkout's bin/site-hosting. No pip, virtual environment or development tools are needed there.
+
+## Site inventory
+
+Copy [sites.EXAMPLE.yaml](sites.EXAMPLE.yaml) to /etc/site-hosting/sites.yaml, or pass
+`--config FILE` (use `-` for stdin) to `site-hosting sites`. Keep secrets out of this list.
+`server.host` is the SSH host GitHub reaches. `ssh` selects a workstation alias.
+Use `alias_of` for redirects and `www: false` for a single hostname.
+For the edge, keep `--config` for the edge settings and add `--sites FILE` to supply
+Apache domains from the inventory. Without a list the edge still reads `apache.domains`.
+
+Run `site-hosting check [domain ...]` for all five checks or select areas with
+`--only cert,names,headers`. See [Check a site](docs/server-setup.md#check-a-site).
+
+The server operator can run `site-hosting plan`, `add`, `apply-conf` and `new-key`.
+See [Add a site](docs/server-setup.md#add-a-site) for login, permissions and manual setup.
+Use `site-hosting agents web --server-notes notes.md --set HOST=example.com` to refresh
+the shared instructions and expand `{{HOST}}` in local notes. Add `--check` for a read-only comparison.
+
+Pass `--server SSH-NAME` to `check`, `add`, `new-key` or `apply-conf` to run the server checkout.
+The local inventory travels in the SSH command. Notes paths are on the server. A terminal allows
+interactive review. With `--json` or redirected input the command uses batch mode and exits 2
+when it would need a prompt. For example, run
+`site-hosting check --server example --config sites.yaml --only cert,names,headers --json`.
+
+To configure SSH, run `site-hosting server init example --host example.com --user operator`.
+Review the proposed Host block. Compare SSH's fingerprint against the server console before accepting.
+Use `site-hosting server status example` for a read-only batch login test. Unlock passphrase-protected
+keys in your SSH agent before using batch commands.
+
 ## What's here
 
 | Path | What it is |
@@ -70,7 +110,7 @@ The secrets live in the site repo's `production` environment. GitHub still requi
 
 | Variable | Value |
 | --- | --- |
-| `DEPLOY_SSH_DEBUG` | Optional, in the site repo or its environment. `1` adds the **Debug SSH** step: host key fingerprints, expected and live, and a verbose log of the connection. Rerunning a job with debug logging does the same. The log can show the server's address, so unset it when you're done. |
+| `DEPLOY_SSH_DEBUG` | Optional, in the site repo or its environment. `1` adds to the log of the step **Connect, upload and check the vhost conf**: host key fingerprints, expected and live, and a verbose log of the connection. Rerunning a job with debug logging does the same. The log can show the server's address, so unset it when you're done. |
 
 ### The SSH connection
 
@@ -80,7 +120,7 @@ The job opens one SSH connection and every step reuses it. It tries up to 3 time
 
 **Check live site** runs separately after a successful **Deploy** on `main`. A green deploy and a red check mean the upload succeeded but the runner couldn't get the expected page over HTTPS. The check changes nothing on the server and rolls nothing back.
 
-In the site repo, add `.github/workflows/check-site.yml`. Set `workflows` to the deploy workflow's `name`, `url` to the canonical URL that returns HTTP 200 directly, and `file` to the matching file **from the repo root** (for example, `web/html/index.html` for a site in `web/`). The [starter](examples/starter/template/repo/.github/workflows/check-site.yml) leaves the `workflow_run` block commented out until you've installed the vhost, set up DNS and the edge, and opened the site from outside.
+In the site repo, add `.github/workflows/check-site.yml`. Set `workflows` to the deploy workflow's `name`, `url` to the canonical URL that returns HTTP 200 directly, and `file` to the matching file **from the repo root** (for example, `web/html/index.html` for a site in `web/`). The [starter](examples/starter/template/repo/.github/workflows/check-site.yml) checks after successful deployments when the repository variable `LIVE_CHECK` is `on`. Set it after opening the site from outside. Manual checks always work.
 
 ```yaml
 name: Check live site
@@ -97,7 +137,7 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'workflow_dispatch' || (vars.LIVE_CHECK == 'on' && github.event.workflow_run.conclusion == 'success')
     concurrency:
       group: check-live-site
       cancel-in-progress: true
@@ -112,15 +152,31 @@ The check needs no secrets or SSH. It checks out only `file` at the deploy's com
 
 A newer check cancels a running one. To check again without uploading, use **Actions → Check live site → Run workflow**. A manual run compares against the selected ref, which may have moved since the last successful deploy.
 
+## Develop
+
+Run ./code in Bash or .\code in PowerShell or cmd. It creates .venv, installs the editable package
+and dev group, and opens VS Code with that environment active. Use --no-open for setup alone or
+--setup to reinstall. A change to pyproject.toml triggers the next install automatically.
+Install ShellCheck and actionlint on PATH. Run poe for the available tasks, poe check for static checks,
+poe test for unit tests, and poe local-ci for the full suite (requires Docker Compose and Bash).
+Outside the environment use .venv/bin/poe or .venv\Scripts\poe.
+
 ## Testing
 
 Run `python tests/run.py` with Python 3 and Docker Compose on Linux or Windows with Docker Desktop set to Linux containers. The first run downloads the images and builds an Ubuntu client and server. The suite generates a starter site, deploys it twice through SSH, and checks HTTPS through Traefik and Apache. It also tests failed uploads, retries and errors. No server credentials or public DNS records are needed.
 
 For separate steps, run `python tests/run.py up`, `python tests/run.py test` and `python tests/run.py down`. A failed start or test cleans up automatically. Run `down` after a successful split run or an interrupted session. The one-command run always tears down the stack.
 
-[CI](.github/workflows/ci.yml) runs the same suite and exercises both composite actions on the runner. Only the runner publishes ports, on loopback. Lint checks the workflows and both starter layouts with the live check disabled and enabled.
+[CI](.github/workflows/ci.yml) runs the same suite and exercises both composite actions on the runner. Only the runner publishes ports, on loopback. Lint checks the workflows and both starter layouts with and without launch tasks.
 
 ## Versioning
+
+Bump `version` in pyproject.toml before each release. CI builds the wheel from the source archive,
+tests that wheel and attaches both files and SHA256SUMS to a GitHub release. The fixed tag
+`vX.Y.Z` and the workflow tag `v1` are pushed atomically. A repeated version fails.
+The server step targets the workstation package version and leaves a newer checkout alone.
+`--server-ref` explicitly selects a branch, release or commit, including a rollback. Review
+the diff before approving. Rolling back v1 alone leaves fixed releases unchanged.
 
 Site repos call `@v1`. Moving that tag changes the workflows for every caller on its next run.
 Breaking changes, such as removing an input, get `v2`. Each site switches when its caller is updated.
@@ -140,8 +196,7 @@ Breaking changes, such as removing an input, get `v2`. Each site switches when i
 
 Lint records the remote tag object ID before testing. Release checks the branch head and pushes
 the tested commit with a lease on that object ID. A stale run, rejected push or failed remote
-verification fails Release. If the token lacks permission, the log gives the equivalent guarded
-commands. Review the current refs before retrying. Never replace the lease with an unconditional force push.
+verification fails Release. If permission is missing, correct the workflow permissions before retrying. Review the current refs before retrying. Never replace the lease with an unconditional force push.
 The summary lists the previous commit, tested commit, rehearsal SHA when checked and verified tag target.
 
 ### Roll back v1

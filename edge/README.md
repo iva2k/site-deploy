@@ -2,6 +2,21 @@
 
 Reverse-proxies named subdomains from the public internet to machines on the LAN, with automatic Let's Encrypt certificates. Standalone stack - sits in front of any number of LAN hosts and is the only component that needs the router's port forwards.
 
+## Caller-supplied servers
+
+Use `--servers FILE` or `--servers -` for JSON in the servers.json format, for example
+`{"servers":[{"target":"example","config":"config.yaml"}]}`. Pass a target to select it
+or omit it for the group. Explicit command-line settings take precedence. Supplying the
+records implies `--no-record`, which also works alone to suppress updates to servers.json.
+
+## Compare with the server
+
+`site-hosting edge diff server --config config.yaml` uses one SSH connection and returns 0 for
+identical files, 1 for changes and 2 for an error. Deployment shows this comparison too.
+Use `--sites sites.yaml` to supply Apache domains. No live .env is read. Each new deployment
+saves only the names of variables in .site-hosting-env-keys. The first comparison on an older
+install has no baseline for those names. Manual .env edits are outside this comparison.
+
 ## Topology
 
 ```text
@@ -49,7 +64,7 @@ python edge/deploy.py edge-host
 Before the edge, it sets up what the server needs, so the same command takes a fresh Debian or Ubuntu server all the way but for one thing: Docker and its compose plugin, which you install first ([Prerequisites](#prerequisites)). It logs in as a user who can sudo, or as root. Each step checks first, so on a server that is already set up it changes nothing and asks nothing:
 
 1. **Key login.** If logging in with a key doesn't work yet, it offers to set it up: it makes `~/.ssh/id_ed25519` (or the `-i` key) if it's missing, then adds the public key to the server's `~/.ssh/authorized_keys` using your password, once. Later runs log in with the key.
-2. **The server step** (`--no-server` skips it). It installs the packages that are missing (`apache2 git rsync python3 ca-certificates`) and enables the Apache modules sites use (`rewrite remoteip deflate expires`). It moves Apache behind the edge: `Listen 127.0.0.1:880` in `ports.conf`, and its `Listen 80` commented out (with a backup next to the file, restored if `configtest` fails). Then it clones this repo into `/opt/site-hosting`, or updates that clone after you have read the incoming commits and their diff. It lists what it would change and asks before it changes anything; your sudo password is asked only then. It stops on a clone that has local changes, isn't root-owned, or has diverged.
+2. **The server step** (`--no-server` skips it). It installs the packages that are missing (`apache2 git rsync python3 python3-yaml ca-certificates`) and enables the Apache modules sites use (`headers rewrite remoteip deflate expires`). It moves Apache behind the edge: `Listen 127.0.0.1:880` in `ports.conf`, and its `Listen 80` commented out (with a backup next to the file, restored if `configtest` fails). Then it clones this repo into `/opt/site-hosting`, or updates that clone to the workstation's release after you have read the incoming commits and their diff. Use `--server-ref` to select a different release. Review `site-hosting apache status` before replacing changed files with `sudo site-hosting apache install --reinstall`. It lists what it would change and asks before it changes anything; your sudo password is asked only then. It stops on a clone that has local changes, isn't root-owned, or has diverged.
 3. **The edge**, as below (`--server-only` stops before it).
 
 **Every server at once.** A deploy to a named server that succeeds records it in `edge/servers.json`, together with the options it ran with: `-p`, `-i`, `--remote-dir`, `--config`, `--env-file`, `--reuse` and `--no-server`. Then a bare `python edge/deploy.py` deploys every recorded server in turn, each with its own options. It lists them and asks once, skips the live log, carries on past a server that fails, and ends with a summary. It skips a server recorded without a config (one deployed through the interview, or with `--reuse` and no config), and `--list` and the summary say so: a bare run never starts the interview, and `--reuse` without the config would break that server's edge (see `--reuse` below). Deploy such a server by name once with `--config <file>`, and later bare runs include it. Flags you add to the bare command, such as `--no-server` or `--recreate`, apply to every server. Per-server options (`-i`, `-p`, `--remote-dir`, `--config`, `--env-file`) are refused there: deploy that server by name with the new value instead, which updates its record. `--list` shows the records; `user@host --forget` drops one.

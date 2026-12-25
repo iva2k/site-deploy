@@ -187,15 +187,18 @@ server has a parking vhost. So the vhost goes live before DNS points at the serv
   merge after Lint and Test pass. Only a separately approved manual CI release on `main` moves `v1`.
   See site-hosting's README "Versioning" for the rehearsal and rollback. Breaking changes get `v2`.
 - `/opt/site-hosting` on the server is root-owned and its scripts run as root. Update it only after the user has read
-  the diff: `sudo git -C /opt/site-hosting log -p HEAD..origin/main` after a fetch, then `merge --ff-only`.
+  the diff: `sudo git -C /opt/site-hosting diff HEAD v1.0.0` after a fetch, then `checkout --detach v1.0.0` (use the reviewed release).
 - Each site's deploy key lives only in that repo's `production` environment secret `SSH_KEY`. Never copy it anywhere
-  else, and never handle it yourself: the user pastes it into GitHub.
+  else, and never handle it yourself: the user pastes it into GitHub or runs `site-hosting add` or `new-key` to transfer it directly.
 - **The edge** routes a domain and gets its certificate only when the server's edge config lists it. A deploy of the
   edge rewrites the server's `routes.yml`, so a domain missing from that config loses its route: render first
   (`edge/deploy.py --render-only`), diff against the server, and deploy only after the user has read the diff.
   Extra routes for one site (an ops console, say) are separate files next to `routes.yml`; a deploy leaves them alone.
 
 ## Adding a site
+
+On a prepared server the operator can use `site-hosting plan` and `site-hosting add` with a site inventory.
+Set up DNS, routing and certificates first for this path. The steps below cover a manual launch.
 
 In this order; each step's details are in the repo that owns it.
 
@@ -212,7 +215,7 @@ In this order; each step's details are in the repo that owns it.
    returns the server's address before the edge requests a certificate: Let's Encrypt limits retries after failures.
 6. **Check from outside:** `https://` on every name gives the same codes as step 4. `000` means the certificate isn't
    ready yet: look at the edge's Traefik log.
-7. **Enable Check live site** by uncommenting the `workflow_run` block in `.github/workflows/check-site.yml`.
+7. **Enable Check live site** by setting the repository variable `LIVE_CHECK` to `on`.
    Check the first run against the canonical URL.
 
 <!-- ===== This server: below this line, this repo's own part; above it, site-hosting's examples/AGENTS.md. ===== -->

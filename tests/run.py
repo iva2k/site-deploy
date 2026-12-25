@@ -89,10 +89,15 @@ def test():
         server("test", "!", "-e", SITE + "/html/obsolete")
         server("test", "!", "-e", "/var/www/example.test-other")
         stall.result()
+        server("bash", "tests/shared.sh")
+        server("bash", "tests/commands.sh")
+        client("remote")
 
 
 def down():
     if not (STATE / "project").exists():
+        # Interrupted before anything started. A leftover directory blocks the next up.
+        shutil.rmtree(STATE, ignore_errors=True)
         return
     project = (STATE / "project").read_text()
     compose("down", "--volumes", "--timeout", "2")

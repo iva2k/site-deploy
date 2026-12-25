@@ -1,5 +1,9 @@
 **
 !scripts/*.sh
+!apache/**
+!pyproject.toml
+!bin/site-hosting
+!src/site_hosting/*.py
 !.github/actions/**
 !examples/AGENTS.md
 !examples/starter/new-site.py

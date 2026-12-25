@@ -1,0 +1,7 @@
+server:
+  host: server
+  ssh: server
+  directory: /repo
+domains:
+  - name: example.test
+    site: {name: Example, repo: test/site}

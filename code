@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+for py in python3 python; do
+  if command -v "$py" >/dev/null; then exec "$py" "$(dirname "$0")/dev.py" "$@"; fi
+done
+echo 'Python 3.10 or newer is required.' >&2
+exit 1

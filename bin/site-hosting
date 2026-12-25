@@ -1,0 +1,9 @@
+#!/usr/bin/python3 -I
+"""Run the trusted checkout, even through a symlink in /usr/local/bin."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from site_hosting.cli import main  # noqa: E402
+
+raise SystemExit(main())
