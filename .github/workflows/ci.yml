@@ -49,7 +49,7 @@ jobs:
       - run: poe release-test
       - run: poe build
       - run: cd dist && sha256sum -- *.whl *.tar.gz > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: distributions
           path: dist/
@@ -69,7 +69,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: distributions
           path: dist
@@ -157,7 +157,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: distributions
           path: dist
@@ -184,11 +184,12 @@ jobs:
       ((inputs.target == 'pypi' && needs.release.result == 'success') ||
        (inputs.target == 'testpypi' && needs.release.result == 'skipped'))
     environment: ${{ inputs.target }}
+    concurrency: publish-${{ inputs.target }}
     permissions:
       id-token: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: distributions
           path: dist
@@ -201,6 +202,21 @@ jobs:
           test "$(sha256sum -- "${files[@]}")" = "$(cat SHA256SUMS)"
           mkdir ../packages
           mv -- "${files[@]}" ../packages/
+      # TestPyPI returned 200 for identical uploads. Production has a fixed-tag guard in Release.
+      - name: Refuse a repeated TestPyPI version
+        if: inputs.target == 'testpypi'
+        working-directory: packages
+        run: |
+          source=(*.tar.gz)
+          [[ ${source[0]} =~ ^iva2k_site_hosting-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$ ]]
+          version=${BASH_REMATCH[1]}
+          status=$(curl -sS --retry 2 --max-time 30 -o /dev/null -w '%{http_code}' \
+            "https://test.pypi.org/pypi/iva2k-site-hosting/$version/json")
+          case "$status" in
+            404) ;;
+            200) echo "::error::Version $version already exists on TestPyPI. Nothing uploaded."; exit 1 ;;
+            *) echo "::error::Cannot check TestPyPI version $version (HTTP $status)."; exit 1 ;;
+          esac
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: packages/
@@ -221,7 +237,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: distributions
           path: dist
