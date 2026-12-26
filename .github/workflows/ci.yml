@@ -6,6 +6,12 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      target:
+        description: Rehearse on TestPyPI or release both Git tags and publish to PyPI
+        type: choice
+        options: [testpypi, pypi]
+        default: pypi
+        required: true
       verified_sha:
         description: Full commit tested by the dummy site, if retested
         type: string
@@ -23,7 +29,7 @@ jobs:
     steps:
       - name: Record the v1 object before testing
         id: tag
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi'
         shell: bash
         run: |
           repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
@@ -141,7 +147,7 @@ jobs:
     name: Release
     needs: [lint, test, wheel]
     if: >-
-      success() && github.event_name == 'workflow_dispatch' &&
+      success() && github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' &&
       github.ref == 'refs/heads/main' && github.repository == 'iva2k/site-hosting'
     permissions:
       contents: write
@@ -155,9 +161,73 @@ jobs:
         with:
           name: distributions
           path: dist
+      - name: Match the first package release to its TestPyPI rehearsal before moving either tag
+        run: |
+          if [[ -z $(git tag --list 'v[0-9]*.[0-9]*.[0-9]*') ]]; then
+            python3 tests/published.py --check-rehearsal
+          fi
       - name: Verify the tested commit and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           OLD_V1: ${{ needs.lint.outputs.v1 }}
           VERIFIED_SHA: ${{ inputs.verified_sha }}
         run: bash .github/scripts/release.sh
+
+  publish:
+    name: Publish
+    needs: [lint, test, wheel, release]
+    # A rehearsal deliberately skips Release. Never publish after a failed job.
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.repository == 'iva2k/site-hosting' &&
+      needs.lint.result == 'success' && needs.test.result == 'success' && needs.wheel.result == 'success' &&
+      ((inputs.target == 'pypi' && needs.release.result == 'success') ||
+       (inputs.target == 'testpypi' && needs.release.result == 'skipped'))
+    environment: ${{ inputs.target }}
+    permissions:
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: distributions
+          path: dist
+      - name: Verify and isolate the two tested files
+        working-directory: dist
+        run: |
+          files=(*.whl *.tar.gz)
+          test "${#files[@]}" = 2
+          sha256sum --check SHA256SUMS
+          test "$(sha256sum -- "${files[@]}")" = "$(cat SHA256SUMS)"
+          mkdir ../packages
+          mv -- "${files[@]}" ../packages/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: packages/
+          repository-url: ${{ inputs.target == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
+
+  verify:
+    name: Verify published package
+    needs: publish
+    if: "!cancelled() && needs.publish.result == 'success'"
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - run: python -m pip install pipx
+      - name: Compare checksums and install the published wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+        run: python tests/published.py

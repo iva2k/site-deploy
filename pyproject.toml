@@ -6,15 +6,44 @@ build-backend = "hatchling.build"
 name = "iva2k-site-hosting"
 version = "1.0.0"
 description = "Deploy and operate static sites behind Traefik and Apache"
-readme = "README.md"
+dynamic = ["readme"]
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Topic :: System :: Systems Administration",
+    "Topic :: Internet :: WWW/HTTP :: Site Management",
+]
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=5.4"]
+
+[project.urls]
+Repository = "https://github.com/iva2k/site-hosting"
+Documentation = "https://github.com/iva2k/site-hosting#readme"
+Issues = "https://github.com/iva2k/site-hosting/issues"
+Releases = "https://github.com/iva2k/site-hosting/releases"
 
 [project.scripts]
 site-hosting = "site_hosting.cli:main"
 
 [dependency-groups]
 dev = ["build", "hatchling>=1.27", "mypy", "poethepoet>=0.35", "ruff", "types-PyYAML"]
+
+[tool.hatch.metadata.hooks.custom]
+
+# Nested .gitignore files don't protect a local build from packaging edge credentials.
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "README.md", "hatch_build.py", "src/site_hosting", "sites.EXAMPLE.yaml",
+    "apache", "scripts", "examples", "edge/deploy.py", "edge/docker-compose.yml",
+    "edge/dynamic/routes.yml", "edge/apache", "edge/README.md",
+    "edge/config.EXAMPLE.yaml", "edge/.env.example",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/site_hosting"]
@@ -52,7 +81,7 @@ location = ".venv"
 format = {cmd = "ruff format src tests", help = "Format Python sources"}
 format-check = {cmd = "ruff format --check src tests", help = "Check formatting without writing"}
 lint = {sequence = ["ruff", "scripts"], help = "Run Ruff, ShellCheck and actionlint"}
-ruff = {cmd = "ruff check src edge/deploy.py examples/starter/new-site.py tests", help = "Lint Python"}
+ruff = {cmd = "ruff check src edge/deploy.py examples/starter/new-site.py tests hatch_build.py", help = "Lint Python"}
 scripts = {cmd = "python tests/lint.py", help = "Lint shell scripts and workflows"}
 typecheck = {cmd = "mypy src", help = "Check Python types"}
 check = {sequence = ["format-check", "lint", "typecheck"], help = "Check formatting, lint and types"}
