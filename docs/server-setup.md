@@ -12,9 +12,10 @@ From your machine, `python edge/deploy.py user@host --server-only` does steps 1 
 
 After installing the checkout and enabling headers, review `site-hosting apache status`.
 Run `sudo site-hosting apache install` to configure the loopback port, disable the default :80
-vhost and install missing settings. Review existing files, especially mods-available/status.conf,
-with status before using `--reinstall` to replace them with backups. Use `--page FILE` for
-a custom parking page. Test the inventory and the fallback vhost with `site-hosting apache test`.
+vhost and install missing settings. It replaces the package's own mods-available/status.conf, but keeps
+files you changed: `status` and `install` then exit 3. Review them with `status` before using `--reinstall`
+to replace them with backups. Use `--page FILE` for a custom parking page, which later runs keep.
+A `Listen` on the port in another Apache file is kept too. Test the inventory and the fallback vhost with `site-hosting apache test`.
 
 
 ```bash

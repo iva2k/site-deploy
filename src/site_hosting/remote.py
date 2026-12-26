@@ -24,7 +24,11 @@ if ! remote_version=$("$cli" --version) || ! "$cli" "$1" --help >/dev/null 2>&1;
   echo "Server lacks $1. $update" >&2
   exit 2
 fi
-if [ "$remote_version" != "$local_version" ]; then
+# An installed package knows no commit: then compare the versions alone.
+a=$remote_version b=$local_version
+case $a in *" "*) ;; *) b=${b%% *} ;; esac
+case $b in *" "*) ;; *) a=${a%% *} ;; esac
+if [ "$a" != "$b" ]; then
   echo "Server $remote_version, workstation $local_version. $update" >&2
 fi
 "$cli" "$@" --config "$tmp/sites.yaml"

@@ -1,6 +1,7 @@
 """Manage Apache's loopback port, neutral default vhost and status policy."""
 
 import difflib
+import hashlib
 import http.client
 import os
 import re
@@ -18,15 +19,30 @@ LINK = APACHE / "sites-enabled/000-parking.conf"
 PAGE = Path("/var/www/site-hosting-parking/index.html")
 PORTS = APACHE / "ports.conf"
 STATUS = APACHE / "mods-available/status.conf"
+KEPT = 3  # exit code: nothing to do except files the operator changed, which stay
+
+
+def stock(path):
+    """Whether a file is still the one its Debian package installed."""
+    if not shutil.which("dpkg-query"):
+        return False
+    listed = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Conffiles}\n", "apache2"], capture_output=True, text=True
+    ).stdout
+    return f"{path} {hashlib.md5(path.read_bytes()).hexdigest()}" in (line.strip() for line in listed.splitlines())
 
 
 def settings(port, page):
     ports = PORTS.read_text()
     ports = re.sub(r"(?im)^(\s*Listen\s+(?:\S+:)?80(?:\s+http)?[ \t]*)$", r"# \1", ports)
-    if not re.search(rf"(?im)^\s*Listen\s+127\.0\.0\.1:{port}\s*$", ports):
-        if re.search(rf"(?im)^\s*Listen\s+(?:\S+:)?{port}\b", ports):
-            raise ValueError(f"review the existing listener on {port}")
+    # A second Listen on the same port fails, so look in every file that may hold one.
+    enabled = [*APACHE.glob("conf-enabled/*.conf"), *APACHE.glob("sites-enabled/*")]
+    texts = [ports, *(path.read_text("utf-8", "replace") for path in enabled if path.is_file())]
+    found = re.findall(rf"(?im)^\s*Listen\s+((?:\S+:)?{port})(?:\s|$)", "\n".join(texts))
+    if not found:
         ports += f"\nListen 127.0.0.1:{port}\n"
+    elif f"127.0.0.1:{port}" not in found:
+        print(f"Keeping Listen {', '.join(found)}, which other hosts may reach. The edge needs 127.0.0.1:{port}")
     return {
         PORTS: ports,
         STATUS: "# Keep mod_status available without a public handler.\nExtendedStatus On\n",
@@ -59,12 +75,14 @@ def install(options):
         old = path.read_text("utf-8") if path.exists() else None
         if old == text:
             continue
+        if path == PAGE and old is not None and not options.page:
+            continue  # the operator's own parking page
         print(
             "".join(
                 difflib.unified_diff((old or "").splitlines(True), text.splitlines(True), str(path), "proposed")
             )
         )
-        if old is not None and path != PORTS and not options.reinstall:
+        if old is not None and path != PORTS and not options.reinstall and not stock(path):
             print(f"Keeping {path}. Review and use --reinstall to replace.")
             skipped = True
         else:
@@ -75,12 +93,13 @@ def install(options):
     if link:
         print("Enable", PARK)
     if options.action == "status":
-        return int(skipped or link or bool(changed))
+        return 1 if link or changed else KEPT * skipped
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         raise ValueError("run sudo site-hosting apache install")
     backups: dict[Path, Path | None] = {}
     default = APACHE / "sites-enabled/000-default.conf"
     disabled = None
+    restarted = False
     try:
         if (
             default.is_symlink()
@@ -103,6 +122,7 @@ def install(options):
             LINK.symlink_to(PARK)
         if link or changed or options.restart or disabled:
             subprocess.run(["apache2ctl", "configtest"], check=True)
+            restarted = True
             subprocess.run(
                 ["systemctl", "restart" if options.restart or PORTS in changed else "reload", "apache2"],
                 check=True,
@@ -117,8 +137,10 @@ def install(options):
                 shutil.copy2(backup, path)
             else:
                 path.unlink(missing_ok=True)
+        if restarted:  # a failed restart leaves Apache stopped
+            subprocess.run(["systemctl", "restart", "apache2"])
         raise
-    return int(skipped)
+    return KEPT * skipped
 
 
 def test(options):

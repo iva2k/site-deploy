@@ -121,7 +121,7 @@ inspect() {
 }
 
 inspect_repo() {
-  local owner mode head url up
+  local owner mode head url up rc
   if [ ! -e "$DIR" ]; then
     echo "plan: clone $REPO at $REF into $DIR"
     return
@@ -152,8 +152,13 @@ inspect_repo() {
     return
   fi
   if [ -x "$DIR/bin/site-hosting" ]; then
-    "$DIR/bin/site-hosting" apache status --port "${LISTEN##*:}" >/dev/null ||
-      echo "plan: install missing Apache settings (review changed files with site-hosting apache status)"
+    rc=0
+    "$DIR/bin/site-hosting" apache status --port "${LISTEN##*:}" >/dev/null || rc=$?
+    case $rc in
+      0) ;;
+      3) echo "warn: changed Apache settings stay as they are: review them with site-hosting apache status" ;;
+      *) echo "plan: install missing Apache settings" ;;
+    esac
   fi
   up=$(git ls-remote -- "$url" "refs/tags/$REF" "refs/heads/$REF" 2>/dev/null | cut -f1)
   if [[ $REF =~ ^[0-9a-f]{40}$ ]]; then up=$REF; fi
@@ -187,7 +192,7 @@ review() {
 }
 
 apply() {
-  local missing pkgs m backup="" restart=0
+  local missing pkgs m restart=0 rc=0
   exec </dev/null
   umask 022
   export DEBIAN_FRONTEND=noninteractive
@@ -219,8 +224,12 @@ apply() {
   fi
   extra=()
   if [ "$restart" = 1 ]; then extra+=(--restart); fi
-  "$DIR/bin/site-hosting" apache install --port "${LISTEN##*:}" "${extra[@]}" ||
-    { echo "error: review sudo $DIR/bin/site-hosting apache install --port ${LISTEN##*:} --reinstall"; return 1; }
+  "$DIR/bin/site-hosting" apache install --port "${LISTEN##*:}" "${extra[@]}" || rc=$?
+  case $rc in
+    0) ;;
+    3) echo "warn: changed Apache settings were kept: to replace them, sudo $DIR/bin/site-hosting apache install --port ${LISTEN##*:} --reinstall" ;;
+    *) echo "error: installing the Apache settings failed"; return 1 ;;
+  esac
   echo "  $DIR at $(g log -1 --format='%h %s')"
   if [ "$(readlink /usr/local/bin/site-hosting)" != "$DIR/bin/site-hosting" ]; then
     ln -sT "$DIR/bin/site-hosting" /usr/local/bin/site-hosting || return 1

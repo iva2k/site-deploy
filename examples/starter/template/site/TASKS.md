@@ -11,7 +11,7 @@ Status: id | priority | title #### description | blocked_by
 {{#if launch}}
 The steps of AGENTS.md "Adding a site", for `{{canonical}}`. Until Apache knows these names, it answers them with its first vhost, so DNS comes after the vhost is live. The certificate renews about 60 days after it is issued; HSTS stays at one day until then.
 
-* [ ] 001 | P1 | [HUMAN] [OPS] Create the site on the server. #### On the server: `sudo a2enmod headers deflate remoteip`, then `sudo /opt/site-hosting/scripts/site-setup.sh {{domain}} --ssh-host <host GitHub connects to>`. It creates the user `{{deploy_user}}` and `/var/www/{{domain}}`, and prints the values for [#002], including a new private key. |
+* [ ] 001 | P1 | [HUMAN] [OPS] Create the site on the server. #### On the server: `sudo a2enmod headers deflate remoteip`, `sudo /opt/site-hosting/scripts/site-apply-conf.sh --shared` for the settings that all sites share, then `sudo /opt/site-hosting/scripts/site-setup.sh {{domain}} --ssh-host <host GitHub connects to>`. It creates the user `{{deploy_user}}` and `/var/www/{{domain}}`, and prints the values for [#002], including a new private key. |
 
 * [ ] 002 | P1 | [HUMAN] Add the deploy secrets in GitHub. #### Settings → Environments → `production`: `SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS` from [#001]'s output, and `SSH_PORT` only if not 22. The key goes into `SSH_KEY` and nowhere else. | 001
 
@@ -26,6 +26,6 @@ The steps of AGENTS.md "Adding a site", for `{{canonical}}`. Until Apache knows 
 {{/if}}
 * [ ] 006 | P2 | [FEATURE] Write the site's content. #### Replace the starter text in `html/index.html`, the colours in `html/site.css` and `html/assets/favicon.svg`. Add an `og:image` once there is one. |
 
-* [ ] 007 | P3 | [OPS] Raise `Strict-Transport-Security` to a year after the first renewal. #### Once the certificate has renewed once, set `max-age=31536000` in `{{domain}}.conf`, push, and have the conf installed with `site-apply-conf.sh {{domain}}`. |{{#if launch}} 005{{/if}}
+* [ ] 007 | P3 | [OPS] Raise `Strict-Transport-Security` to a year after the first renewal. #### Once the certificate has renewed once, add `Header always set Strict-Transport-Security "max-age=31536000"` after each `Include` in `{{domain}}.conf`, push, and have the conf installed with `site-apply-conf.sh {{domain}}`. |{{#if launch}} 005{{/if}}
 
 * [ ] 009 | P5 | _next_id: duplicate this line for a new task and bump this id |
