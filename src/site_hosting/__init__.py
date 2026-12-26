@@ -32,9 +32,12 @@ def package_version() -> str:
 def version_label() -> str:
     label = package_version()
     if not INSTALLED and (CHECKOUT / ".git").exists():
-        result = subprocess.run(
-            ["git", "-C", CHECKOUT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True
-        )
+        # The server's clone belongs to root, and Git refuses another user's clone without safe.directory.
+        git = ["git", "-c", f"safe.directory={CHECKOUT.as_posix()}", "-C", str(CHECKOUT)]
+        try:
+            result = subprocess.run([*git, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
+        except FileNotFoundError:
+            return label
         if not result.returncode:
             label += " " + result.stdout.strip()
     return label

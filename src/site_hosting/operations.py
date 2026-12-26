@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import agents, resource
-from .checks import check, conf_current, privileged, request
+from .checks import SHARED, check, conf_current, deployed, privileged, request
 from .sites import Domain, Inventory
 
 
@@ -51,8 +51,15 @@ def apply(inventory, names, shared=False):
     for domain in inventory.selected(names):
         if not domain.site:
             continue
-        if not names and conf_current(domain, root_command()):
-            continue
+        if not names:
+            try:
+                deployed(domain, domain.name + ".conf", root_command())
+                if conf_current(domain, root_command()):
+                    continue
+            except FileNotFoundError:
+                if not domain.site.get("conf_command"):
+                    print(f"{domain.name}: no conf deployed yet")
+                    continue
         if domain.site.get("conf_command"):
             print(domain.site["conf_command"])
         else:
@@ -115,7 +122,7 @@ def plan(inventory: Inventory, d: Domain):
         raise ValueError("install a recent gh with variable support from GitHub's apt repository")
     runtime()
     for setting in ("user.name", "user.email"):
-        if not output("git", "config", "--get", setting):
+        if subprocess.run(["git", "config", "--get", setting], stdout=subprocess.DEVNULL).returncode:
             raise ValueError("set git config --global " + setting)
     probe = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-T", "git@github.com"],
@@ -128,6 +135,8 @@ def plan(inventory: Inventory, d: Domain):
     for module in ("headers", "deflate", "remoteip"):
         if not Path("/etc/apache2/mods-enabled", module + ".load").exists():
             raise ValueError("sudo a2enmod headers deflate remoteip")
+    if not SHARED.is_file():
+        raise ValueError("install the shared Apache settings: site-hosting apply-conf --shared")
     addresses = set(output("hostname", "-I").split()) | {"127.0.0.1", "::1"}
     for member in inventory.group(d):
         for name in member.names:
@@ -211,6 +220,7 @@ def starter(inventory, d, folder, notes):
 
 
 def runs(gh, repo, workflow, sha):
+    # GitHub answers 404 until it has registered a new repository's workflow.
     return json.loads(
         gh(
             "run",
@@ -227,7 +237,9 @@ def runs(gh, repo, workflow, sha):
             "databaseId,headSha,conclusion,event",
             "--limit",
             "50",
+            optional=True,
         )
+        or "[]"
     )
 
 

@@ -205,7 +205,8 @@ In this order; each step's details are in the repo that owns it.
 1. **Site repo:** `examples/starter/new-site.py` writes it: site root with `html/`, `<domain>.conf`, the workflow,
    this file plus `CLAUDE.md`, a README with the site's values (domains, canonical name, deploy user, deploy path,
    what is excluded, Apache modules) and a `TASKS.md` whose Launch sprint is these steps.
-2. **Server** (user): `sudo a2enmod <modules the conf needs>`, then
+2. **Server** (user): `sudo a2enmod <modules the conf needs>`, once per server
+   `sudo /opt/site-hosting/scripts/site-apply-conf.sh --shared`, then
    `sudo /opt/site-hosting/scripts/site-setup.sh <domain> --ssh-host <host GitHub connects to>`.
 3. **GitHub** (user): `production` environment secrets `SSH_HOST`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS` from the
    script's output; `SSH_PORT` only if not 22.

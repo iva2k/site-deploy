@@ -61,4 +61,5 @@ actual=$(git ls-remote --exit-code --refs origin "$tag")
 actual=$(git ls-remote --exit-code --refs origin "$fixed")
 [[ $actual == "$GITHUB_SHA"$'\t'"$fixed" ]] || fail "Remote $release does not point to the tested commit."
 echo "- Verified remote v1: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-gh release create "$release" --verify-tag --generate-notes "dist/$wheel" "dist/$source" dist/SHA256SUMS
+gh release create "$release" --verify-tag --generate-notes "dist/$wheel" "dist/$source" dist/SHA256SUMS ||
+  fail "The tags are published, but the GitHub release isn't, and a rerun refuses $release. Download this run's distributions and run: gh release create $release --verify-tag --generate-notes <files>"

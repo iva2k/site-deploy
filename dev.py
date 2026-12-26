@@ -30,7 +30,10 @@ if "--no-open" not in args:
     os.environ["VIRTUAL_ENV"] = str(env)
     os.environ["PATH"] = str(scripts) + os.pathsep + os.environ["PATH"]
     path = os.pathsep.join(p for p in os.get_exec_path() if Path(p).resolve() != root)
+    # Windows looks in the current folder first, where this repo's own code.cmd is.
+    os.chdir(env)
     editor = shutil.which("code", path=path)
+    os.chdir(root)
     if not editor or Path(editor).resolve().parent == root:
         sys.exit("VS Code was not found on PATH.")
     sys.exit(subprocess.call([editor, ".", *(a for a in args if a != "--setup")]))
