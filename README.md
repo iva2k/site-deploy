@@ -4,8 +4,15 @@ Shared hosting for static sites that Apache serves from one server behind Traefi
 
 ## Install
 
-Use Python 3.10 or newer. Before the first PyPI release, install a reviewed commit in a virtual environment
-with `pip install git+https://github.com/iva2k/site-hosting@<commit>`. Run `site-hosting --version` and `site-hosting --help`.
+On a workstation with Python 3.10 or newer and [pipx](https://pipx.pypa.io/stable/installation/), run
+
+```bash
+pipx install iva2k-site-hosting
+site-hosting --version
+site-hosting --help
+```
+
+To try a reviewed commit before release, use `pipx install git+https://github.com/iva2k/site-hosting@<commit>`.
 The installed edge command looks for config.yaml, .env and servers.json under %APPDATA%/site-hosting
 on Windows or $XDG_CONFIG_HOME/site-hosting (default ~/.config/site-hosting) on Unix.
 A checkout keeps them under edge/. Try the renderer with
@@ -189,10 +196,29 @@ Breaking changes, such as removing an input, get `v2`. Each site switches when i
    **both** dummy callers to the candidate's full SHA. Verify the upload from a subdirectory and
    the automatic HTTPS check at the deployed site commit. Supply that tested site-hosting SHA as
    `verified_sha` on the release run. Use the same input to request this comparison for later releases.
-3. When ready to release, choose **Actions → CI → Run workflow** on **main**. Leave `verified_sha` empty
-   to use the recorded first rehearsal, or supply a new passing SHA as above. This manual run repeats
-   Lint and Test. Only **Release** gets write access, and only on the original repository's `main`.
-   Do not dispatch CI on `main` just to rerun tests.
+3. Rehearse the first package release on TestPyPI. After merging, run
+   `gh workflow run ci.yml --ref main -f target=testpypi`. This runs all checks, skips **Release** and
+   publishes through the `testpypi` environment without moving either tag. Wait for both **Verify published
+   package** jobs to pass. Before creating the first fixed version tag, **Release** checks that both
+   files match the TestPyPI downloads byte for byte.
+   Repeating the upload of the same version must fail. Use a new version for a changed build.
+4. To release, choose **Actions → CI → Run workflow** on **main** with the default target `pypi`.
+   Leave `verified_sha` empty to use the recorded dummy-site rehearsal, or supply a new passing SHA as
+   above. Only **Release** can write repository contents. It moves both tags and creates the GitHub
+   release before **Publish** requests approval for the `pypi` environment. At that point `v1` is
+   already live. Review the release and its `SHA256SUMS` before approving.
+
+Configure each index's trusted publisher for `iva2k/site-hosting`, workflow `ci.yml` and the matching
+GitHub environment. Restrict both environments to `main` and require a reviewer for `pypi`. Only
+**Publish** can request an identity token. It verifies and uploads the tested wheel and source archive
+without rebuilding. Windows and Linux jobs then download both files from the selected index, check their
+SHA-256 digests against CI (and the GitHub release on production), install the wheel with pipx and run
+`site-hosting --version`. Dependencies come from PyPI even during a rehearsal.
+
+If publication fails before either file reaches the index, fix the cause and rerun the failed job on
+the same run. A new release run will reject the existing tag. A published PyPI version cannot be
+replaced. For a broken release, [yank it](https://docs.pypi.org/project-management/yanking/), give the
+reason and publish a corrected version with a new number. Yanking leaves the Git tags in place.
 
 Lint records the remote tag object ID before testing. Release checks the branch head and pushes
 the tested commit with a lease on that object ID. A stale run, rejected push or failed remote

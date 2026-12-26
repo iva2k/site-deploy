@@ -45,6 +45,31 @@ def block(text, name):
 def manage(args):
     if not re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", args.name):
         raise ValueError("invalid SSH alias")
+    cmd = ["ssh", "-o", "StrictHostKeyChecking=ask", "-o", "ConnectTimeout=12"]
+
+    def test():
+        return subprocess.run([*cmd, "-o", "BatchMode=yes", args.name, "hostname"]).returncode
+
+    if args.action == "status":
+        # Let OpenSSH resolve shared Host blocks, patterns and Include files.
+        # Only init needs a block it can safely replace.
+        cmd += ["-o", "UpdateHostKeys=no"]
+        if args.host:
+            if not re.fullmatch(r"[a-zA-Z0-9][\w.:-]*", args.host):
+                raise ValueError("invalid HostName")
+            cmd += ["-o", f"HostName={args.host}"]
+        for flag, value in (("-p", args.port), ("-l", args.user), ("-i", args.identity)):
+            if value is not None:
+                cmd += [flag, str(value)]
+        settings = subprocess.check_output([*cmd, "-G", args.name], text=True)
+        for line in settings.splitlines():
+            field, _, value = line.partition(" ")
+            if field in ("hostname", "port", "user"):
+                print(line)
+            elif field == "identityfile":
+                print(line, "(present)" if Path(value).expanduser().is_file() else "(missing)")
+        return int(bool(test()))
+
     directory = Path.home() / ".ssh"
     config = directory / "config"
     text = config.read_bytes().decode() if config.exists() else ""
@@ -78,14 +103,6 @@ Host {args.name}
     IdentitiesOnly yes
 # site-hosting end {args.name}
 """
-    cmd = ["ssh", "-o", "StrictHostKeyChecking=ask", "-o", "ConnectTimeout=12"]
-
-    def test():
-        return subprocess.run([*cmd, "-o", "BatchMode=yes", args.name, "hostname"]).returncode
-
-    if args.action == "status":
-        print(f"{host}:{port} {key} ({'present' if key.exists() else 'missing'})", flush=True)
-        return int(bool(test()))
     if old != new:
         print("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), "current", "proposed")))
         confirm("Replace existing unmarked Host block?" if old and not managed else "Write SSH configuration?")

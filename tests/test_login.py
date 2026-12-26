@@ -7,6 +7,31 @@ from site_hosting import login
 
 
 class Login(unittest.TestCase):
+    def test_status_shared_alias(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(Path, "home", return_value=Path(tmp)),
+            patch.object(
+                login.subprocess, "check_output", return_value="hostname example.test\nport 2222\n"
+            ) as get,
+            patch.object(login.subprocess, "run") as run,
+        ):
+            config = Path(tmp) / ".ssh/config"
+            config.parent.mkdir()
+            before = b"Host first second\n    HostName example.test\n"
+            config.write_bytes(before)
+            args = Namespace(name="first", action="status", identity=None, host=None, port=2222, user=None)
+            run.return_value.returncode = 0
+            self.assertEqual(login.manage(args), 0)
+            self.assertEqual(get.call_args.args[0][-4:], ["-p", "2222", "-G", "first"])
+            self.assertEqual(run.call_args.args[0][-3:], ["BatchMode=yes", "first", "hostname"])
+            run.return_value.returncode = 255
+            self.assertEqual(login.manage(args), 1)
+            self.assertEqual(config.read_bytes(), before)
+            args.action = "init"
+            with self.assertRaisesRegex(ValueError, "shared Host block"):
+                login.manage(args)
+
     def test_init(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -43,7 +68,3 @@ class Login(unittest.TestCase):
             ask.side_effect = None
             login.manage(args)
             self.assertIn(before, [p.read_bytes() for p in folder.glob("config.bak-*")])
-            args.action = "status"
-            after = config.read_bytes()
-            login.manage(args)
-            self.assertEqual(after, config.read_bytes())
